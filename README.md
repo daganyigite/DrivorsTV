@@ -3,7 +3,10 @@
 Écran d'accueil personnel pour la télé Google TV (Smart Technology STT-4380K).
 
 - Barre du haut : profil, Rechercher, Accueil / Direct / Applis, Assistant, Maison, Paramètres, Réglages rapides, heure
-- Grande bannière « À la une » qui tourne entre tes applis (◀ ▶ pour changer, OK pour ouvrir)
+- Grande bannière « À la une » façon cinéma : logo officiel du film, image qui zoome lentement,
+  fondu entre les titres, note ★, étiquette « Nouveau », boutons Regarder / Bande-annonce / Infos,
+  lueur aux couleurs du film (◀ ▶ aux bords des boutons pour changer de titre)
+- Fiche d'un film ou d'une série en plein écran, dans le même style
 - Rangée « Sélection pour toi » (bannières des applis) et « Mes applis » (icônes rondes)
 - Page « Applis » avec toutes les applis installées
 - Appui long sur une appli : ouvre sa fiche (pour la désinstaller ou forcer l'arrêt)

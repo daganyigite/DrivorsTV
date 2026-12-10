@@ -104,6 +104,42 @@ object Images {
         }
     }
 
+    /**
+     * Donne l'image à [done] (sur l'écran), sans toucher à aucune vue : la grande bannière
+     * garde ainsi l'image actuelle jusqu'à ce que la suivante soit prête.
+     * [alpha] : garder la transparence (logos des films).
+     */
+    fun get(url: String?, maxWidth: Int, alpha: Boolean = false, done: (Bitmap?) -> Unit) {
+        if (url.isNullOrEmpty()) { done(null); return }
+        val hit = cache.get(url)
+        if (hit != null) { done(hit); return }
+        pool.execute {
+            val bmp = fetch(url, maxWidth, alpha)
+            main.post { done(bmp) }
+        }
+    }
+
+    /** Charge une image à l'avance (en mémoire), pour qu'elle s'affiche tout de suite ensuite. */
+    fun preload(url: String?, maxWidth: Int, alpha: Boolean = false) {
+        if (url.isNullOrEmpty() || cache.get(url) != null) return
+        pool.execute { fetch(url, maxWidth, alpha) }
+    }
+
+    private fun fetch(url: String, maxWidth: Int, alpha: Boolean): Bitmap? {
+        cache.get(url)?.let { return it }
+        val f = fileFor(url)
+        var bytes: ByteArray? = try { if (f != null && f.exists()) f.readBytes() else null } catch (_: Exception) { null }
+        if (bytes == null) {
+            bytes = try { Net.get(url) } catch (_: Exception) { null }
+            if (bytes != null && f != null) try { f.writeBytes(bytes) } catch (_: Exception) {}
+        } else {
+            f?.setLastModified(System.currentTimeMillis())
+        }
+        val bmp = bytes?.let { try { decode(it, maxWidth, alpha) } catch (_: Throwable) { null } }
+        if (bmp != null) cache.put(url, bmp)
+        return bmp
+    }
+
     /** Garde au plus ~80 Mo d'images sur la télé (les plus anciennes partent d'abord). */
     private fun prune() {
         val files = dir?.listFiles()?.sortedBy { it.lastModified() } ?: return
@@ -114,14 +150,14 @@ object Images {
         }
     }
 
-    private fun decode(b: ByteArray, maxWidth: Int): Bitmap? {
+    private fun decode(b: ByteArray, maxWidth: Int, alpha: Boolean = false): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(b, 0, b.size, bounds)
         var sample = 1
         while (bounds.outWidth / (sample * 2) >= maxWidth) sample *= 2
         return BitmapFactory.decodeByteArray(b, 0, b.size, BitmapFactory.Options().apply {
             inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
+            inPreferredConfig = if (alpha) Bitmap.Config.ARGB_8888 else Bitmap.Config.RGB_565
         })
     }
 }

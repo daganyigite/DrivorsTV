@@ -1,7 +1,13 @@
 package com.rodrigue.drivorstv
 
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
+import android.graphics.Bitmap
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
+import java.util.Locale
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Canvas
@@ -56,7 +62,7 @@ class MainActivity : Activity() {
     private val panel = Color.parseColor("#161B23")
     private val fg = Color.parseColor("#F2F4F7")
     private val muted = Color.parseColor("#C9D0DB")
-    private val accent = Color.parseColor("#5B8DEF") // piste 5 : bleu plus profond
+    private val accent = Color.parseColor("#6EA8FE")
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
@@ -69,14 +75,25 @@ class MainActivity : Activity() {
     private var newsLoadedAt = 0L
     private var newsFilter: String? = null
     private var pendingUpdate: Updater.Release? = null
-    private var weather: List<Content.Weather> = emptyList()
-    private var weatherLoadedAt = 0L
 
     private lateinit var scroll: ScrollView
     private lateinit var column: LinearLayout
     private lateinit var topBar: View
     private lateinit var heroBox: FrameLayout
-    private lateinit var heroImage: ImageView
+    // Grande bannière : deux images l'une sur l'autre, la nouvelle apparaît en fondu sur l'ancienne
+    private lateinit var heroA: ImageView
+    private lateinit var heroB: ImageView
+    private var heroFront = 0
+    private var heroToken = 0
+    private lateinit var ambient: View
+    private var ambientColor = 0
+    private lateinit var heroText: LinearLayout
+    private lateinit var heroLogo: ImageView
+    private lateinit var heroInfo: LinearLayout
+    private lateinit var heroTrailer: TextView
+    private lateinit var heroMore: TextView
+    private var dotFill: View? = null
+    private var resumed = false
     private lateinit var bgDim: View
     private lateinit var homeRows: LinearLayout
     private lateinit var appsPage: LinearLayout
@@ -97,8 +114,6 @@ class MainActivity : Activity() {
     private var videos: List<Video> = emptyList()
     private var videosLoadedAt = 0L
     private lateinit var myAppsRow: LinearLayout
-    private lateinit var weatherRow: LinearLayout
-    private lateinit var weatherRowTitle: TextView
     private lateinit var heroSource: TextView
     private lateinit var heroTitle: TextView
     private lateinit var heroLine: TextView
@@ -113,13 +128,11 @@ class MainActivity : Activity() {
     private val tabs = mutableListOf<TextView>()
     private var currentTab = TAB_HOME
 
-    private val rotate = object : Runnable {
-        override fun run() {
-            if (featured.size > 1 && !heroOpen.hasFocus()) {
-                featuredIndex = (featuredIndex + 1) % featured.size
-                showFeatured()
-            }
-            handler.postDelayed(this, 12_000) // piste 5 : 12 s au lieu de 9 s
+    /** Passe au titre suivant ; showFeatured() reprogramme le prochain passage. */
+    private val rotate = Runnable {
+        if (featured.size > 1) {
+            featuredIndex = (featuredIndex + 1) % featured.size
+            showFeatured()
         }
     }
 
@@ -148,7 +161,6 @@ class MainActivity : Activity() {
         restoreCache()
         checkUpdate(manual = false)
         handler.postDelayed(newsTimer, NEWS_EVERY)
-        refreshAll() // piste 6 : chargement parallèle au démarrage
     }
 
     override fun onDestroy() {
@@ -206,12 +218,6 @@ class MainActivity : Activity() {
             if (n.exists()) {
                 news = Content.newsFromJson(n.readText())
                 newsLoadedAt = prefs.getLong("news_at", 0L)
-            }
-            val w = java.io.File(filesDir, "weather.json")
-            if (w.exists()) {
-                weather = Content.weatherFromJson(w.readText())
-                weatherLoadedAt = prefs.getLong("weather_at", 0L)
-                if (weather.isNotEmpty()) fillWeather()
             }
         } catch (_: Exception) {}
     }
@@ -285,69 +291,22 @@ class MainActivity : Activity() {
         super.onResume()
         if (appsDirty) { appsDirty = false; refreshApps() }
         if (this::homeItem.isInitialized) homeItem.text = homeLabel()
-        // Piste 6 : un seul bloc parallèle au lieu de 3 appels séparés
-        refreshAll()
+        // (rangée Crunchyroll vide = chargement aussi, même si le reste est récent)
+        if (System.currentTimeMillis() - showsLoadedAt > 3 * 3600_000L || crunchy.isEmpty()) loadShows()
+        if (System.currentTimeMillis() - videosLoadedAt > 3600_000L) loadVideos()
         // Recherche de mise à jour une fois par jour (pas seulement au démarrage)
         if (System.currentTimeMillis() - prefs.getLong("update_at", 0L) > 12 * 3600_000L) checkUpdate(manual = false)
-        handler.removeCallbacks(rotate)
-        handler.postDelayed(rotate, 12_000)
+        resumed = true
+        scheduleRotate()
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
         handler.removeCallbacks(rotate)
     }
 
-    // ---------------------------------------------------------------- piste 6 : chargement parallèle
-
-    /** Lance les 3 sources en même temps. Chacune met à jour l'UI dès qu'elle arrive. */
-    private fun refreshAll() {
-        val now = System.currentTimeMillis()
-        val needShows   = now - showsLoadedAt   > 3 * 3600_000L || crunchy.isEmpty()
-        val needVideos  = now - videosLoadedAt  > 3600_000L
-        val needWeather = now - weatherLoadedAt > 3600_000L
-        if (!needShows && !needVideos && !needWeather) return
-        val pool = java.util.concurrent.Executors.newFixedThreadPool(3)
-        if (needShows) pool.submit {
-            val list = try { Content.loadShows(BuildConfig.TMDB_KEY) } catch (_: Exception) { emptyList() }
-            val cr   = try { Content.loadProvider(BuildConfig.TMDB_KEY, 283, "Crunchyroll") } catch (_: Exception) { emptyList() }
-            runOnUiThread {
-                if (cr.isNotEmpty()) crunchy = cr
-                if (list.isNotEmpty()) {
-                    shows = list; showsLoadedAt = System.currentTimeMillis(); saveShows()
-                    featured = list.take(6); featuredIndex = 0
-                }
-                fillSelection(); showFeatured()
-            }
-        }
-        if (needVideos) pool.submit {
-            val l = try { Content.loadYoutube() } catch (_: Exception) { emptyList() }
-            runOnUiThread {
-                if (l.isNotEmpty()) {
-                    videos = l; videosLoadedAt = System.currentTimeMillis()
-                    try {
-                        java.io.File(filesDir, "youtube.json").writeText(Content.videosToJson(l))
-                        prefs.edit().putLong("videos_at", videosLoadedAt).apply()
-                    } catch (_: Exception) {}
-                    fillSelection()
-                }
-            }
-        }
-        if (needWeather) pool.submit {
-            val w = try { Content.loadWeather() } catch (_: Exception) { emptyList() }
-            runOnUiThread {
-                if (w.isNotEmpty()) {
-                    weather = w; weatherLoadedAt = System.currentTimeMillis()
-                    try { java.io.File(filesDir, "weather.json").writeText(Content.weatherToJson(w))
-                        prefs.edit().putLong("weather_at", weatherLoadedAt).apply()
-                    } catch (_: Exception) {}
-                    fillWeather()
-                }
-            }
-        }
-        pool.shutdown()
-    }
-
+    /** Appui sur le bouton Accueil alors qu'on est déjà dans le lanceur. */
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         hideQuickPanel()
@@ -387,7 +346,7 @@ class MainActivity : Activity() {
         scroll.addView(column)
 
         heroBox = buildHero()
-        column.addView(heroBox, LinearLayout.LayoutParams(MATCH, dp(300)))
+        column.addView(heroBox, LinearLayout.LayoutParams(MATCH, dp(320)))
 
         homeRows = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -400,9 +359,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        // Piste 4 : rangée météo
-        weatherRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        weatherRowTitle = rowTitle("Météo").apply { setPadding(0, dp(14), 0, dp(8)); visibility = View.GONE }
         filmsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         seriesRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         filmsTitle = rowTitle("Films du moment").apply { setPadding(0, dp(14), 0, dp(8)); visibility = View.GONE }
@@ -411,11 +367,9 @@ class MainActivity : Activity() {
         youtubeTitle = channelTitle("YouTube", YOUTUBE).apply { visibility = View.GONE }
         crunchyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         crunchyTitle = channelTitle("Crunchyroll", CRUNCHYROLL).apply { visibility = View.GONE }
-        // Ordre : Mes applis, Météo, YouTube, Crunchyroll, Sélection
+        // Ordre : Mes applis, puis les chaînes d'applis (Crunchyroll), puis la sélection
         homeRows.addView(rowTitle("Mes applis"))
         homeRows.addView(hScroll(myAppsRow))
-        homeRows.addView(weatherRowTitle)
-        homeRows.addView(hScroll(weatherRow))
         homeRows.addView(youtubeTitle)
         homeRows.addView(hScroll(youtubeRow))
         homeRows.addView(crunchyTitle)
@@ -480,22 +434,6 @@ class MainActivity : Activity() {
             setPadding(dp(48), dp(18), dp(48), 0)
         }
 
-        // Piste 7 : bouton profil (appui long → menu)
-        val profileBtn = TextView(this).apply {
-            val p = Profiles.active(prefs)
-            text = p.name.take(1).uppercase()
-            setTextColor(accent)
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = rounded(Color.parseColor("#1A2340"), 99)
-            isFocusable = true
-            setOnLongClickListener { showProfileMenu(); true }
-            setOnClickListener { showProfileMenu() }
-            focusEffect(this, ring = true)
-        }
-        bar.addView(profileBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
-
         // Pilule : Rechercher, Accueil, Canal+, News, Applis
         val nav = pillBox()
         nav.addView(iconButton(R.drawable.ic_search, "Rechercher") { openSearch() })
@@ -555,9 +493,11 @@ class MainActivity : Activity() {
 
     /** Image du film / de la série sur TOUT l'écran, derrière le reste. */
     private fun buildBackdrop(): FrameLayout {
-        val layer = FrameLayout(this).apply { background = HeroArt(accent) }
-        heroImage = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-        layer.addView(heroImage, FrameLayout.LayoutParams(MATCH, MATCH))
+        val layer = FrameLayout(this).apply { background = HeroArt(accent); clipChildren = true }
+        heroA = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        heroB = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; alpha = 0f }
+        layer.addView(heroA, FrameLayout.LayoutParams(MATCH, MATCH))
+        layer.addView(heroB, FrameLayout.LayoutParams(MATCH, MATCH))
         // voile à gauche (texte lisible) et en bas (rangées lisibles)
         layer.addView(View(this).apply {
             background = GradientDrawable(
@@ -571,6 +511,11 @@ class MainActivity : Activity() {
                 intArrayOf(0x000B0E14, 0x990B0E14.toInt(), 0xF20B0E14.toInt())
             )
         }, FrameLayout.LayoutParams(MATCH, MATCH).apply { topMargin = dp(230) })
+        // lueur aux couleurs du film affiché, sous les rangées
+        ambient = View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0, 0))
+        }
+        layer.addView(ambient, FrameLayout.LayoutParams(MATCH, MATCH).apply { topMargin = dp(200) })
         // assombrit le fond quand on descend dans les rangées ou qu'on change d'onglet
         bgDim = View(this).apply { setBackgroundColor(bg); alpha = 0f }
         layer.addView(bgDim, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -587,51 +532,55 @@ class MainActivity : Activity() {
     private fun buildHero(): FrameLayout {
         val box = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
 
-        val textCol = LinearLayout(this).apply {
+        heroText = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipToPadding = false
             clipChildren = false
-            setPadding(dp(48), dp(86), 0, 0)
+            setPadding(dp(48), dp(72), 0, 0)
         }
+        // Pastille de la plateforme, à ses couleurs (rouge Netflix, bleu Prime Video…)
         heroSource = TextView(this).apply {
-            setTextColor(fg); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.1f
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        // Logo officiel du film ; le titre écrit ne sert que s'il n'y a pas de logo
+        heroLogo = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_START
+            adjustViewBounds = true
+            maxHeight = dp(84)
+            maxWidth = dp(400)
+            visibility = View.GONE
         }
         heroTitle = TextView(this).apply {
-            setTextColor(fg); textSize = 42f; typeface = Typeface.DEFAULT_BOLD // piste 5 : 42 sp
+            setTextColor(fg); textSize = 38f; typeface = Typeface.DEFAULT_BOLD
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(4), 0, dp(4))
+            setShadowLayer(dp(8).toFloat(), 0f, dp(2).toFloat(), 0x99000000.toInt())
         }
+        heroInfo = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         heroLine = TextView(this).apply {
             setTextColor(Color.parseColor("#E3E7ED")); textSize = 14f
+            setLineSpacing(0f, 1.15f)
             maxLines = 2; ellipsize = TextUtils.TruncateAt.END
         }
-        heroOpen = TextView(this).apply {
-            text = "Regarder"
-            setTextColor(fg)
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(20), dp(9), dp(20), dp(9))
-            background = glass()
-            isFocusable = true
-            setOnClickListener { featured.getOrNull(featuredIndex)?.let { watchOrDetail(it) } }
-            setOnKeyListener { _, code, ev ->
-                if (ev.action != KeyEvent.ACTION_DOWN || featured.size < 2) return@setOnKeyListener false
-                when (code) {
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> { featuredIndex = (featuredIndex + 1) % featured.size; showFeatured(); true }
-                    KeyEvent.KEYCODE_DPAD_LEFT -> { featuredIndex = (featuredIndex - 1 + featured.size) % featured.size; showFeatured(); true }
-                    else -> false
-                }
-            }
-            setOnFocusChangeListener { v, f ->
-                v.animate().scaleX(if (f) 1.08f else 1f).scaleY(if (f) 1.08f else 1f).setDuration(120).start()
-                v.background = if (f) glassBright() else glass()
-            }
+        heroOpen = heroButton("▶  Regarder", primary = true) { featured.getOrNull(featuredIndex)?.let { watchOrDetail(it) } }
+        heroTrailer = heroButton("Bande-annonce") { featured.getOrNull(featuredIndex)?.trailer?.let { openTrailer(it) } }
+        heroMore = heroButton("Infos") { featured.getOrNull(featuredIndex)?.let { openShow(it) } }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipChildren = false; clipToPadding = false
         }
-        textCol.addView(heroSource)
-        textCol.addView(heroTitle, LinearLayout.LayoutParams(dp(560), WRAP))
-        textCol.addView(heroLine, LinearLayout.LayoutParams(dp(520), WRAP))
-        textCol.addView(heroOpen, wrapParams().apply { topMargin = dp(14) })
-        box.addView(textCol, FrameLayout.LayoutParams(MATCH, MATCH))
+        buttons.addView(heroOpen, wrapParams(end = 12))
+        buttons.addView(heroTrailer, wrapParams(end = 12))
+        buttons.addView(heroMore)
+
+        heroText.addView(heroSource, wrapParams())
+        heroText.addView(heroLogo, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(10) })
+        heroText.addView(heroTitle, LinearLayout.LayoutParams(dp(560), WRAP).apply { topMargin = dp(6) })
+        heroText.addView(heroInfo, wrapParams().apply { topMargin = dp(10) })
+        heroText.addView(heroLine, LinearLayout.LayoutParams(dp(520), WRAP).apply { topMargin = dp(8) })
+        heroText.addView(buttons, wrapParams().apply { topMargin = dp(14) })
+        box.addView(heroText, FrameLayout.LayoutParams(MATCH, MATCH))
 
         dots = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         box.addView(dots, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END or Gravity.BOTTOM).apply {
@@ -666,7 +615,7 @@ class MainActivity : Activity() {
                 setOnFocusChangeListener { _, _ -> styleChips() }
             }, wrapParams(end = 8))
         }
-        page.addView(newsChips)
+        page.addView(hScroll(newsChips))
         newsList = GridLayout(this).apply {
             columnCount = 3
             setPadding(0, dp(16), 0, 0)
@@ -713,7 +662,7 @@ class MainActivity : Activity() {
         list.addView(updateItem)
         list.addView(TextView(this).apply {
             text = "Drivors TV v" + Updater.currentName(this@MainActivity) +
-                "\nFilms et séries : TMDB · Actualités : RFI, France 24"
+                "\nFilms et séries : TMDB · Actualités : RFI, France 24, BBC Afrique, Jeune Afrique, Le Monde"
             setTextColor(muted); textSize = 12f
             setPadding(dp(14), dp(10), 0, 0)
         })
@@ -804,11 +753,7 @@ class MainActivity : Activity() {
         if (from == to) return
         l.add(to, l.removeAt(from))
         apps = l
-        val order = l.joinToString(",") { it.pkg }
-        prefs.edit().putString("app_order", order).apply()
-        // piste 7 : mémoriser l'ordre dans le profil actif
-        val active = Profiles.active(prefs)
-        Profiles.save(prefs, active.copy(appOrder = l.map { it.pkg }))
+        prefs.edit().putString("app_order", l.joinToString(",") { it.pkg }).apply()
         rebuildAppRows()
         refocusApp(a.pkg)
     }
@@ -861,7 +806,41 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- films et séries
-    // loadShows et loadVideos remplacés par refreshAll() — piste 6
+
+    private fun loadShows() {
+        Thread {
+            val list = try { Content.loadShows(BuildConfig.TMDB_KEY) } catch (_: Exception) { emptyList() }
+            val cr = try { Content.loadProvider(BuildConfig.TMDB_KEY, 283, "Crunchyroll") } catch (_: Exception) { emptyList() }
+            runOnUiThread {
+                if (cr.isNotEmpty()) crunchy = cr
+                if (list.isNotEmpty()) {
+                    shows = list
+                    showsLoadedAt = System.currentTimeMillis()
+                    saveShows()
+                    featured = list.take(6)
+                    featuredIndex = 0
+                }
+                fillSelection()
+                showFeatured()
+            }
+        }.start()
+    }
+
+    private fun loadVideos() {
+        Thread {
+            val l = try { Content.loadYoutube() } catch (_: Exception) { emptyList() }
+            runOnUiThread {
+                if (l.isNotEmpty()) {
+                    videos = l; videosLoadedAt = System.currentTimeMillis()
+                    try {
+                        java.io.File(filesDir, "youtube.json").writeText(Content.videosToJson(l))
+                        prefs.edit().putLong("videos_at", videosLoadedAt).apply()
+                    } catch (_: Exception) {}
+                    fillSelection()
+                }
+            }
+        }.start()
+    }
 
     /** Ouvre la vidéo directement dans l'appli YouTube de la télé. */
     private fun openVideo(v: Video) {
@@ -874,97 +853,6 @@ class MainActivity : Activity() {
 
     private fun findApp(pkg: String, name: String): App? =
         apps.firstOrNull { it.pkg == pkg } ?: apps.firstOrNull { it.label.contains(name, ignoreCase = true) }
-
-    // ---------------------------------------------------------------- piste 4 : météo
-
-    private fun fillWeather() {
-        weatherRow.removeAllViews()
-        for (w in weather) weatherRow.addView(weatherCard(w))
-        val visible = weather.isNotEmpty()
-        weatherRowTitle.visibility = if (visible) View.VISIBLE else View.GONE
-        (weatherRow.parent as? View)?.visibility = weatherRowTitle.visibility
-    }
-
-    private fun weatherCard(w: Content.Weather): View {
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = rounded(panel, 14)
-            isFocusable = true
-            clipToOutline = true
-        }
-        card.addView(TextView(this).apply { text = w.emoji; textSize = 28f })
-        card.addView(TextView(this).apply {
-            text = w.city; setTextColor(fg); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, 0)
-        })
-        card.addView(TextView(this).apply {
-            text = "${w.temp}°"; setTextColor(fg); textSize = 36f; typeface = Typeface.DEFAULT_BOLD
-        })
-        card.addView(TextView(this).apply {
-            text = w.desc; setTextColor(muted); textSize = 11f
-        })
-        focusEffect(card, ring = true, radius = 14)
-        card.layoutParams = LinearLayout.LayoutParams(dp(160), WRAP).apply { marginEnd = dp(14) }
-        return card
-    }
-
-    // ---------------------------------------------------------------- piste 7 : profils
-
-    private fun showProfileMenu() {
-        val profiles = Profiles.list(prefs)
-        val active = Profiles.active(prefs)
-        val names = profiles.map {
-            if (it.id == active.id) "● ${it.name}" else "  ${it.name}"
-        }.toMutableList()
-        names.add("+ Nouveau profil")
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Profils")
-            .setItems(names.toTypedArray()) { _, i ->
-                if (i < profiles.size) switchProfile(profiles[i])
-                else createProfile()
-            }
-            .setNegativeButton("Annuler", null)
-            .show()
-    }
-
-    private fun switchProfile(p: Profile) {
-        Profiles.switch(prefs, p.id)
-        // Restaurer les préférences du profil
-        val edit = prefs.edit()
-        edit.putString("app_order", p.appOrder.joinToString(","))
-        if (p.canalPkg.isNotEmpty()) edit.putString("canal_pkg", p.canalPkg)
-        edit.apply()
-        newsFilter = p.newsFilter.ifEmpty { null }
-        apps = loadApps()
-        rebuildAppRows()
-        canalTab.text = canalLabel()
-        toast("Profil : ${p.name}")
-    }
-
-    private fun createProfile() {
-        val input = android.widget.EditText(this).apply {
-            hint = "Nom du profil"
-            setTextColor(fg)
-            setHintTextColor(muted)
-        }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Nouveau profil")
-            .setView(input)
-            .setPositiveButton("Créer") { _, _ ->
-                val name = input.text.toString().trim().ifEmpty { "Profil" }
-                val p = Profile(
-                    id       = Profiles.newId(),
-                    name     = name,
-                    appOrder = (prefs.getString("app_order", "") ?: "").split(',').filter { it.isNotEmpty() },
-                    canalPkg = prefs.getString("canal_pkg", "") ?: ""
-                )
-                Profiles.save(prefs, p)
-                switchProfile(p)
-            }
-            .setNegativeButton("Annuler", null)
-            .show()
-    }
 
     private fun fillSelection() {
         // YouTube : dernières vidéos des chaînes choisies
@@ -1008,26 +896,235 @@ class MainActivity : Activity() {
 
     private fun showFeatured() {
         val s = featured.getOrNull(featuredIndex)
+        val focused = heroText.findFocus()
         if (s == null) {
-            heroImage.setImageDrawable(null)
-            heroSource.text = ""
+            heroToken++
+            heroA.setImageDrawable(null); heroB.setImageDrawable(null)
+            heroSource.visibility = View.GONE
+            heroLogo.visibility = View.GONE
+            heroTitle.visibility = View.VISIBLE
             heroTitle.text = "Bienvenue"
+            heroInfo.removeAllViews()
             heroLine.text = "Les films et séries du moment s'affichent ici dès que la télé est connectée à internet."
-            heroOpen.visibility = View.GONE
-        } else {
-            Images.load(s.backdrop ?: s.poster, heroImage, 1280)
-            heroSource.text = s.platform.ifEmpty { "Tendance" }
-            heroTitle.text = s.name
-            heroLine.text = metaLine(s) + if (s.summary.isNotBlank()) "  |  " + s.summary else ""
-            heroOpen.text = if (s.platform.isNotEmpty()) "Regarder sur ${s.platform}" else "Plus d'infos"
-            heroOpen.visibility = View.VISIBLE
+            heroLine.visibility = View.VISIBLE
+            for (b in listOf(heroOpen, heroTrailer, heroMore)) b.visibility = View.GONE
+            dots.removeAllViews(); dotFill = null
+            return
         }
-        dots.removeAllViews()
-        featured.indices.forEach { i ->
-            val on = i == featuredIndex
-            dots.addView(View(this).apply { background = rounded(if (on) fg else Color.parseColor("#6B7587"), 99) },
-                LinearLayout.LayoutParams(dp(if (on) 16 else 6), dp(6)).apply { marginStart = dp(6) })
+        showHeroImage(s.backdrop ?: s.poster)
+        // Le titre suivant est préparé pendant que celui-ci s'affiche : le changement est immédiat.
+        featured.getOrNull((featuredIndex + 1) % featured.size)?.let {
+            Images.preload(it.backdrop ?: it.poster, 1280)
+            Images.preload(it.logo, 600, alpha = true)
         }
+
+        heroSource.text = s.platform.ifEmpty { "Tendance" }.uppercase()
+        heroSource.background = rounded(brandColor(s.platform), 6)
+        heroSource.visibility = View.VISIBLE
+
+        // Logo si disponible (déjà en mémoire la plupart du temps), sinon le titre écrit
+        heroTitle.text = s.name
+        heroTitle.visibility = View.VISIBLE
+        heroLogo.visibility = View.GONE
+        heroLogo.tag = s.logo
+        if (s.logo != null) Images.get(s.logo, 600, alpha = true) { bmp ->
+            if (bmp != null && heroLogo.tag == s.logo) {
+                heroLogo.setImageBitmap(bmp)
+                heroLogo.visibility = View.VISIBLE
+                heroTitle.visibility = View.GONE
+            }
+        }
+
+        fillInfo(heroInfo, s)
+        heroLine.text = s.summary
+        heroLine.visibility = if (s.summary.isBlank()) View.GONE else View.VISIBLE
+
+        heroOpen.text = if (s.platform.isNotEmpty()) "▶  Regarder sur ${s.platform}" else "▶  Regarder"
+        heroOpen.visibility = if (s.platform.isNotEmpty()) View.VISIBLE else View.GONE
+        heroTrailer.visibility = if (s.trailer != null) View.VISIBLE else View.GONE
+        heroMore.visibility = View.VISIBLE
+        // Le bouton sélectionné a disparu (ce titre n'a pas de bande-annonce…) : sélection sur le premier
+        if (focused != null && focused.visibility != View.VISIBLE) heroButtons().firstOrNull()?.requestFocus()
+
+        dots.removeAllViews(); dotFill = null
+        if (featured.size > 1) featured.indices.forEach { i ->
+            if (i == featuredIndex) {
+                // Le point du titre affiché se remplit jusqu'au passage au suivant
+                val track = FrameLayout(this).apply { background = rounded(0x55FFFFFF, 99); clipToOutline = true }
+                val fill = View(this).apply { background = rounded(fg, 99); pivotX = 0f; scaleX = 0f }
+                track.addView(fill, FrameLayout.LayoutParams(MATCH, MATCH))
+                dotFill = fill
+                dots.addView(track, LinearLayout.LayoutParams(dp(28), dp(6)).apply { marginStart = dp(6) })
+            } else {
+                dots.addView(View(this).apply { background = rounded(Color.parseColor("#6B7587"), 99) },
+                    LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginStart = dp(6) })
+            }
+        }
+        animateHeroText()
+        scheduleRotate()
+    }
+
+    /** Ligne d'infos : étiquette « Nouveau », note ★, type · année · genres. */
+    private fun fillInfo(row: LinearLayout, s: Show) {
+        row.removeAllViews()
+        if (s.tag.isNotEmpty()) row.addView(TextView(this).apply {
+            text = s.tag.uppercase()
+            setTextColor(bg); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.06f
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = rounded(accent, 4)
+        }, wrapParams(end = 12))
+        if (s.rating > 0) row.addView(TextView(this).apply {
+            text = "★ " + String.format(Locale.FRANCE, "%.1f", s.rating)
+            setTextColor(Color.parseColor("#F5C518")); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+        }, wrapParams(end = 12))
+        row.addView(TextView(this).apply {
+            text = metaLine(s)
+            setTextColor(muted); textSize = 14f
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        })
+    }
+
+    /** Prochain passage automatique, en pause tant qu'un bouton de la bannière est sélectionné. */
+    private fun scheduleRotate() {
+        handler.removeCallbacks(rotate)
+        val fill = dotFill ?: return
+        fill.animate().cancel()
+        if (!resumed || featured.size < 2 || heroText.hasFocus()) return
+        handler.postDelayed(rotate, ROTATE_MS)
+        fill.scaleX = 0f
+        fill.animate().scaleX(1f).setStartDelay(0).setDuration(ROTATE_MS)
+            .setInterpolator(LinearInterpolator()).start()
+    }
+
+    /** La nouvelle image apparaît en fondu sur l'ancienne, puis zoome et glisse lentement. */
+    private fun showHeroImage(url: String?) {
+        val token = ++heroToken
+        Images.get(url, 1280) { bmp ->
+            if (bmp == null || token != heroToken) return@get
+            val front = if (heroFront == 0) heroA else heroB
+            val back = if (heroFront == 0) heroB else heroA
+            back.animate().cancel()
+            back.setImageBitmap(bmp)
+            back.alpha = 0f
+            kenBurns(back, featuredIndex)
+            back.animate().alpha(1f).setStartDelay(0).setDuration(700)
+                .setInterpolator(DecelerateInterpolator()).start()
+            front.animate().alpha(0f).setStartDelay(0).setDuration(700)
+                .setInterpolator(DecelerateInterpolator()).start()
+            heroFront = 1 - heroFront
+            ambientTo(dominantColor(bmp))
+        }
+    }
+
+    /** Effet « Ken Burns » : zoom lent, vers la gauche ou la droite selon le titre. */
+    private fun kenBurns(v: View, i: Int) {
+        val dir = if (i % 2 == 0) 1f else -1f
+        v.scaleX = 1.04f; v.scaleY = 1.04f
+        v.translationX = dir * dp(8)
+        v.animate().scaleX(1.13f).scaleY(1.13f).translationX(-dir * dp(22))
+            .setStartDelay(0).setDuration(ROTATE_MS + 3000).setInterpolator(LinearInterpolator()).start()
+    }
+
+    /** Logo, infos, résumé et boutons entrent l'un après l'autre. */
+    private fun animateHeroText() {
+        for (i in 0 until heroText.childCount) {
+            val c = heroText.getChildAt(i)
+            if (c.hasFocus()) continue // les boutons ne bougent pas sous la télécommande
+            c.animate().cancel()
+            c.alpha = 0f
+            c.translationX = dp(28).toFloat()
+            c.animate().alpha(1f).translationX(0f).setStartDelay(150L + i * 70L).setDuration(450)
+                .setInterpolator(DecelerateInterpolator()).start()
+        }
+    }
+
+    /** Couleur dominante de l'image, ravivée, pour la lueur sous les rangées. */
+    private fun dominantColor(b: Bitmap): Int {
+        val s = Bitmap.createScaledBitmap(b, 12, 7, true)
+        var r = 0L; var g = 0L; var bl = 0L
+        for (x in 0 until 12) for (y in 0 until 7) {
+            val p = s.getPixel(x, y)
+            r += Color.red(p); g += Color.green(p); bl += Color.blue(p)
+        }
+        if (s !== b) s.recycle()
+        val hsv = FloatArray(3)
+        Color.RGBToHSV((r / 84).toInt(), (g / 84).toInt(), (bl / 84).toInt(), hsv)
+        hsv[1] = (hsv[1] * 1.6f).coerceIn(0.35f, 0.85f)
+        hsv[2] = 0.5f
+        return Color.HSVToColor(0x73, hsv)
+    }
+
+    private fun ambientTo(c: Int) {
+        val from = ambientColor
+        ambientColor = c
+        ValueAnimator.ofObject(ArgbEvaluator(), from, c).apply {
+            duration = 900
+            addUpdateListener { a ->
+                (ambient.background as? GradientDrawable)?.setColors(intArrayOf(0, a.animatedValue as Int))
+            }
+            start()
+        }
+    }
+
+    private fun heroButtons() = listOf<View>(heroOpen, heroTrailer, heroMore).filter { it.visibility == View.VISIBLE }
+
+    /** Bouton de la bannière : verre au repos, blanc quand il est sélectionné. ◀ / ▶ aux bords : titre précédent / suivant. */
+    private fun heroButton(label: String, primary: Boolean = false, nav: Boolean = true, action: () -> Unit) = TextView(this).apply {
+        text = label
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(dp(if (primary) 22 else 18), dp(9), dp(if (primary) 22 else 18), dp(9))
+        isFocusable = true
+        background = if (primary) rounded(0xE6FFFFFF.toInt(), 99) else glass()
+        setTextColor(if (primary) bg else fg)
+        setOnClickListener { action() }
+        setOnFocusChangeListener { v, f ->
+            v.animate().scaleX(if (f) 1.08f else 1f).scaleY(if (f) 1.08f else 1f).setStartDelay(0).setDuration(120).start()
+            v.elevation = if (f) dp(8).toFloat() else 0f
+            v.background = when {
+                f -> rounded(Color.WHITE, 99)
+                primary -> rounded(0xE6FFFFFF.toInt(), 99)
+                else -> glass()
+            }
+            setTextColor(if (f || primary) bg else fg)
+            handler.post { scheduleRotate() }
+        }
+        setOnKeyListener { v, code, ev ->
+            if (!nav || ev.action != KeyEvent.ACTION_DOWN || featured.size < 2) return@setOnKeyListener false
+            val visible = heroButtons()
+            when {
+                code == KeyEvent.KEYCODE_DPAD_LEFT && visible.firstOrNull() === v -> {
+                    featuredIndex = (featuredIndex - 1 + featured.size) % featured.size; showFeatured(); true
+                }
+                code == KeyEvent.KEYCODE_DPAD_RIGHT && visible.lastOrNull() === v -> {
+                    featuredIndex = (featuredIndex + 1) % featured.size; showFeatured(); true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /** Couleur de la pastille de chaque plateforme. */
+    private fun brandColor(platform: String) = when (platform) {
+        "Netflix" -> Color.parseColor("#E50914")
+        "Prime Video" -> Color.parseColor("#00A8E1")
+        "Disney+" -> Color.parseColor("#113CCF")
+        "Apple TV+" -> Color.parseColor("#2B2B2B")
+        "HBO Max", "Max" -> Color.parseColor("#5822B4")
+        "Paramount+" -> Color.parseColor("#0064FF")
+        "Canal+" -> Color.parseColor("#1A1A1A")
+        "Crunchyroll" -> Color.parseColor("#F47521")
+        else -> Color.parseColor("#3D5AFE")
+    }
+
+    /** Ouvre la bande-annonce dans l'appli YouTube de la télé. */
+    private fun openTrailer(key: String) {
+        val url = Uri.parse("https://www.youtube.com/watch?v=$key")
+        val pkg = findApp(YOUTUBE, "youtube")?.pkg ?: YOUTUBE
+        if (tryStart(Intent(Intent.ACTION_VIEW, url).setPackage(pkg))) return
+        if (tryStart(Intent(Intent.ACTION_VIEW, Uri.parse("vnd.youtube:$key")))) return
+        if (!tryStart(Intent(Intent.ACTION_VIEW, url))) toast("Impossible d'ouvrir la bande-annonce")
     }
 
     private fun metaLine(s: Show) =
@@ -1046,55 +1143,87 @@ class MainActivity : Activity() {
         if (s.platform.isEmpty() || !openPlatform(s)) openShow(s)
     }
 
-    /** Fiche du film ou de la série. */
+    /** Fiche du film ou de la série, en plein écran, dans le même style que la bannière. */
     private fun openShow(s: Show) {
         detail.removeAllViews()
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(24), dp(24), dp(28), dp(24))
-            background = rounded(panel, 20)
+        detail.tag = s
+        val back = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        Images.load(s.backdrop ?: s.poster, back, 1280)
+        detail.addView(back, FrameLayout.LayoutParams(MATCH, MATCH))
+        detail.addView(View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(0xF50B0E14.toInt(), 0xD90B0E14.toInt(), 0x400B0E14))
+        }, FrameLayout.LayoutParams(MATCH, MATCH))
+        detail.addView(View(this).apply {
+            background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0, 0xE60B0E14.toInt()))
+        }, FrameLayout.LayoutParams(MATCH, MATCH).apply { topMargin = dp(260) })
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false; clipToPadding = false
+            setPadding(dp(56), dp(64), 0, 0)
         }
-        val poster = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            background = rounded(Color.parseColor("#232F55"), 12)
-            clipToOutline = true
-        }
-        Images.load(s.poster, poster, 400)
-        card.addView(poster, LinearLayout.LayoutParams(dp(180), dp(270)).apply { marginEnd = dp(24) })
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(TextView(this).apply {
-            text = s.platform.ifEmpty { "Tendance" }
-            setTextColor(accent); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
-        })
-        col.addView(TextView(this).apply {
+            text = s.platform.ifEmpty { "Tendance" }.uppercase()
+            setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.1f
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rounded(brandColor(s.platform), 6)
+        }, wrapParams())
+        val title = TextView(this).apply {
             text = s.name
-            setTextColor(fg); textSize = 26f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(4))
-        })
-        col.addView(TextView(this).apply { text = metaLine(s); setTextColor(muted); textSize = 14f })
+            setTextColor(fg); textSize = 34f; typeface = Typeface.DEFAULT_BOLD
+            maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+        }
+        val logo = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_START
+            adjustViewBounds = true
+            maxHeight = dp(100); maxWidth = dp(460)
+            visibility = View.GONE
+        }
+        col.addView(logo, LinearLayout.LayoutParams(WRAP, WRAP).apply { topMargin = dp(12) })
+        col.addView(title, LinearLayout.LayoutParams(dp(600), WRAP).apply { topMargin = dp(8) })
+        if (s.logo != null) Images.get(s.logo, 600, alpha = true) { bmp ->
+            if (bmp != null) { logo.setImageBitmap(bmp); logo.visibility = View.VISIBLE; title.visibility = View.GONE }
+        }
+        val info = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fillInfo(info, s)
+        col.addView(info, wrapParams().apply { topMargin = dp(12) })
         col.addView(TextView(this).apply {
             text = s.summary.ifBlank { "Pas de résumé disponible." }
-            setTextColor(fg); textSize = 15f
+            setTextColor(Color.parseColor("#E3E7ED")); textSize = 15f
             setLineSpacing(0f, 1.25f)
-            maxLines = 7; ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(12), 0, 0)
-        })
-        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(18), 0, 0) }
+            maxLines = 6; ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(dp(560), WRAP).apply { topMargin = dp(12) })
+
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; clipChildren = false; clipToPadding = false }
         var first: View? = null
         if (s.platform.isNotEmpty()) {
-            val watch = actionButton("Regarder sur ${s.platform}") {
+            val watch = heroButton("▶  Regarder sur ${s.platform}", primary = true, nav = false) {
                 if (!openPlatform(s)) toast("L'appli ${s.platform} n'est pas installée sur la télé")
             }
             buttons.addView(watch, wrapParams(end = 12)); first = watch
         }
-        val close = actionButton("Fermer") { detail.visibility = View.GONE }
+        s.trailer?.let { key ->
+            val tr = heroButton("Bande-annonce", nav = false) { openTrailer(key) }
+            buttons.addView(tr, wrapParams(end = 12)); if (first == null) first = tr
+        }
+        val close = heroButton("Fermer", nav = false) { detail.visibility = View.GONE }
         buttons.addView(close)
-        col.addView(buttons)
-        card.addView(col, LinearLayout.LayoutParams(0, WRAP, 1f))
-        detail.addView(card, FrameLayout.LayoutParams(dp(760), WRAP, Gravity.CENTER))
+        col.addView(buttons, wrapParams().apply { topMargin = dp(20) })
+        detail.addView(col, FrameLayout.LayoutParams(MATCH, MATCH))
         detail.visibility = View.VISIBLE
         val f = first ?: close
         f.post { f.requestFocus() }
+
+        // Logo, note et bande-annonce pas encore chargés pour ce titre : on les cherche, puis la fiche se met à jour
+        if (!s.detailsLoaded && s.tmdbType.isNotEmpty() && BuildConfig.TMDB_KEY.isNotBlank()) {
+            s.detailsLoaded = true
+            Thread {
+                try { Content.loadDetails(BuildConfig.TMDB_KEY, s) } catch (_: Exception) {}
+                runOnUiThread { if (detail.visibility == View.VISIBLE && detail.tag === s) openShow(s) }
+            }.start()
+        }
     }
 
     // ---------------------------------------------------------------- actualités
@@ -1195,6 +1324,7 @@ class MainActivity : Activity() {
     /** Fiche de l'article, lisible directement sur la télé. */
     private fun openNews(n: News) {
         detail.removeAllViews()
+        detail.tag = null
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(28), dp(24), dp(28), dp(24))
@@ -1265,7 +1395,7 @@ class MainActivity : Activity() {
         Images.load(s.poster, card, 300)
         card.contentDescription = s.name + if (s.platform.isNotEmpty()) " sur ${s.platform}" else ""
         focusEffect(card, ring = true, radius = 12)
-        card.layoutParams = LinearLayout.LayoutParams(dp(110), dp(158)).apply { marginEnd = dp(12) } // piste 5
+        card.layoutParams = LinearLayout.LayoutParams(dp(98), dp(140)).apply { marginEnd = dp(12) }
         return card
     }
 
@@ -1312,8 +1442,8 @@ class MainActivity : Activity() {
             v.foreground = if (f) GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setStroke(dp(3), fg) } else null
             label.visibility = if (f) View.VISIBLE else View.INVISIBLE
         }
-        box.addView(img, LinearLayout.LayoutParams(dp(220), dp(124))) // piste 5
-        box.addView(label, LinearLayout.LayoutParams(dp(220), WRAP))
+        box.addView(img, LinearLayout.LayoutParams(dp(200), dp(112)))
+        box.addView(label, LinearLayout.LayoutParams(dp(200), WRAP))
         box.layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dp(16) }
         return box
     }
@@ -1386,7 +1516,7 @@ class MainActivity : Activity() {
         focusEffect(circle, ring = true, oval = true)
 
         if (!withLabel) {
-            circle.layoutParams = LinearLayout.LayoutParams(dp(76), dp(76)).apply { // piste 5
+            circle.layoutParams = LinearLayout.LayoutParams(dp(69), dp(69)).apply {
                 marginEnd = dp(18)
             }
             return circle
@@ -1396,7 +1526,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
         }
-        cell.addView(circle, LinearLayout.LayoutParams(dp(76), dp(76))) // piste 5
+        cell.addView(circle, LinearLayout.LayoutParams(dp(69), dp(69)))
         cell.addView(TextView(this).apply {
             text = a.label
             setTextColor(muted)
@@ -1465,15 +1595,6 @@ class MainActivity : Activity() {
         setPadding(dp(4), dp(4), dp(4), dp(4))
     }
 
-    /** Verre plus lumineux pour l'élément sélectionné. */
-    private fun glassBright() = GradientDrawable(
-        GradientDrawable.Orientation.TOP_BOTTOM,
-        intArrayOf(0x99FFFFFF.toInt(), 0x59FFFFFF, 0x33FFFFFF)
-    ).apply {
-        cornerRadius = dp(99).toFloat()
-        setStroke(dp(2), 0xCCFFFFFF.toInt())
-    }
-
     /** Effet « verre liquide » : fond translucide, reflet clair en haut, fin liseré lumineux. */
     private fun glass(oval: Boolean = false) = GradientDrawable(
         GradientDrawable.Orientation.TOP_BOTTOM,
@@ -1485,9 +1606,10 @@ class MainActivity : Activity() {
 
     private fun rowTitle(t: String) = TextView(this).apply {
         text = t
-        setTextColor(muted)
-        textSize = 13f
+        setTextColor(fg)
+        textSize = 17f
         typeface = Typeface.DEFAULT_BOLD
+        setShadowLayer(dp(6).toFloat(), 0f, dp(1).toFloat(), 0x80000000.toInt())
         setPadding(0, dp(4), 0, dp(8))
     }
 
@@ -1731,6 +1853,7 @@ class MainActivity : Activity() {
         const val TAB_NEWS = 2
         const val TAB_APPS = 3
         const val NEWS_EVERY = 20 * 60_000L
+        const val ROTATE_MS = 10_000L
         const val CRUNCHYROLL = "com.crunchyroll.crunchyroid"
         const val YOUTUBE = "com.google.android.youtube.tv"
     }

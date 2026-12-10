@@ -22,7 +22,12 @@ data class Show(
     var backdrop: String? = null,
     val kind: String = "Série",
     val year: String = "",
-    val tmdbType: String = ""
+    val tmdbType: String = "",
+    var rating: Double = 0.0,
+    var logo: String? = null,
+    var trailer: String? = null,
+    var tag: String = "",
+    var detailsLoaded: Boolean = false
 )
 
 /** Un article d'actualité. */
@@ -196,17 +201,18 @@ object Content {
                         ?.let { "https://image.tmdb.org/t/p/w1280$it" },
                     kind = if (movie) "Film" else "Série",
                     year = r.optString(if (movie) "release_date" else "first_air_date").take(4),
-                    tmdbType = type
+                    tmdbType = type,
+                    rating = if (r.optInt("vote_count") >= 30) r.optDouble("vote_average", 0.0) else 0.0
                 )
             }
         }
         val all = found.values.toList()
 
-        // Sur quelle plateforme le regarder (Côte d'Ivoire, puis France, puis États-Unis en dernier recours)
+        // Sur quelle plateforme le regarder (Côte d'Ivoire, sinon France)
         for (s in all.take(20)) {
             try {
                 val res = call("${s.tmdbType}/${s.id}/watch/providers").optJSONObject("results") ?: continue
-                for (region in listOf("CI", "FR", "US")) {
+                for (region in listOf("CI", "FR")) {
                     val flat = res.optJSONObject(region)?.optJSONArray("flatrate") ?: continue
                     for (i in 0 until flat.length()) {
                         val n = platformName(flat.getJSONObject(i).optString("provider_name"))
@@ -221,7 +227,66 @@ object Content {
         val withBack = all.filter { it.backdrop != null }
         val picks = (withBack.filter { it.platform.isNotEmpty() }.distinctBy { it.platform } + withBack)
             .distinct().take(6)
+        // Logo, bande-annonce, note et étiquette des 6 titres de la bannière
+        for (s in picks) try { loadDetails(key, s) } catch (_: Exception) {}
         return picks + (all - picks.toSet())
+    }
+
+    private fun tmdb(key: String, path: String): JSONObject {
+        val bearer = key.length > 40
+        val sep = if ('?' in path) '&' else '?'
+        val url = "https://api.themoviedb.org/3/$path" + (if (bearer) "" else "${sep}api_key=$key")
+        val h = if (bearer) mapOf("Authorization" to "Bearer $key", "accept" to "application/json") else emptyMap()
+        return JSONObject(String(Net.get(url, headers = h)))
+    }
+
+    /** Logo officiel (fr, sinon en), bande-annonce YouTube, note et étiquette « Nouveau ». Un seul appel. */
+    fun loadDetails(key: String, s: Show) {
+        val k = key.trim()
+        if (k.isEmpty() || s.tmdbType.isEmpty()) return
+        val d = tmdb(k, "${s.tmdbType}/${s.id}?language=fr-FR&append_to_response=images,videos" +
+            "&include_image_language=fr,en,null&include_video_language=fr,en")
+
+        val logos = d.optJSONObject("images")?.optJSONArray("logos")
+        var logo: String? = null
+        var logoRank = 9
+        for (i in 0 until (logos?.length() ?: 0)) {
+            val l = logos!!.getJSONObject(i)
+            val path = l.optString("file_path")
+            if (!path.endsWith(".png")) continue // les logos .svg ne s'affichent pas
+            val rank = when (l.optString("iso_639_1")) { "fr" -> 0; "en" -> 1; else -> 2 }
+            if (rank < logoRank) { logo = path; logoRank = rank }
+        }
+        s.logo = logo?.let { "https://image.tmdb.org/t/p/w500$it" }
+
+        val vids = d.optJSONObject("videos")?.optJSONArray("results")
+        var trailer: String? = null
+        var trailerRank = 9
+        for (i in 0 until (vids?.length() ?: 0)) {
+            val v = vids!!.getJSONObject(i)
+            val type = v.optString("type")
+            if (v.optString("site") != "YouTube" || (type != "Trailer" && type != "Teaser")) continue
+            val rank = (if (v.optString("iso_639_1") == "fr") 0 else 2) + (if (type == "Trailer") 0 else 1)
+            if (rank < trailerRank && v.optString("key").isNotEmpty()) { trailer = v.optString("key"); trailerRank = rank }
+        }
+        s.trailer = trailer
+
+        if (d.optInt("vote_count") >= 30) s.rating = d.optDouble("vote_average", 0.0)
+        s.tag = tagFor(d, s.tmdbType == "movie")
+        s.detailsLoaded = true
+    }
+
+    private fun tagFor(d: JSONObject, movie: Boolean): String {
+        val day = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        fun within(date: String, days: Long): Boolean = try {
+            val t = day.parse(date)?.time
+            t != null && (System.currentTimeMillis() - t) / 86_400_000L in 0L..days
+        } catch (_: Exception) { false }
+        if (movie) return if (within(d.optString("release_date"), 60)) "Nouveau" else ""
+        if (within(d.optString("first_air_date"), 60)) return "Nouveau"
+        val last = d.optJSONObject("last_episode_to_air") ?: return ""
+        val recent = within(last.optString("air_date"), 45)
+        return if (recent && last.optInt("season_number") > 1) "Nouvelle saison" else ""
     }
 
     /** Les séries les plus populaires d'une plateforme (ex. Crunchyroll = 283), en français. */
@@ -301,20 +366,25 @@ object Content {
     // ------------------------------------------------------------ Actualités
 
     val feeds = listOf(
-        "RFI Afrique"   to "https://www.rfi.fr/fr/afrique/rss",
-        "RFI"           to "https://www.rfi.fr/fr/rss",
-        "France 24"     to "https://www.france24.com/fr/rss",
-        "BBC Afrique"   to "https://feeds.bbci.co.uk/afrique/rss.xml",
+        "RFI Afrique" to "https://www.rfi.fr/fr/afrique/rss",
+        "RFI" to "https://www.rfi.fr/fr/rss",
+        "France 24" to "https://www.france24.com/fr/rss",
+        "BBC Afrique" to "https://feeds.bbci.co.uk/afrique/rss.xml",
         "Jeune Afrique" to "https://www.jeuneafrique.com/feed/",
-        "Le Monde"      to "https://www.lemonde.fr/rss/une.xml",
-        "Sport 24"      to "https://sport24.lefigaro.fr/rss/sport24.xml"
+        "Le Monde" to "https://www.lemonde.fr/rss/une.xml",
+        "Sport" to "https://www.rfi.fr/fr/sports/rss"
     )
 
     fun loadNews(): List<News> {
-        val all = mutableListOf<News>()
-        for ((source, url) in feeds) {
-            try { all += parseRss(source, Net.get(url, 5_000_000)) } catch (_: Exception) {}
-        }
+        // Toutes les sources en même temps : une source lente ne retarde pas les autres.
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(feeds.size)
+        val all = try {
+            pool.invokeAll(feeds.map { (source, url) ->
+                java.util.concurrent.Callable {
+                    try { parseRss(source, Net.get(url, 5_000_000)) } catch (_: Exception) { emptyList() }
+                }
+            }).flatMap { it.get() }
+        } finally { pool.shutdown() }
         return all.distinctBy { it.title.lowercase() }
             .sortedByDescending { it.date?.time ?: 0L }
             .take(60)
@@ -355,7 +425,10 @@ object Content {
 
     private fun parseDate(s: String): Date? = try {
         SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss Z", Locale.ENGLISH).parse(s.trim())
-    } catch (_: Exception) { null }
+    } catch (_: Exception) {
+        // Jeune Afrique : 2026-12-10T19:27:11+00:00
+        try { SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ENGLISH).parse(s.trim()) } catch (_: Exception) { null }
+    }
 
     // ------------------------------------------------------------ Copie locale (démarrage instantané)
 
@@ -364,7 +437,9 @@ object Content {
             .put("id", s.id).put("name", s.name).put("platform", s.platform)
             .put("poster", s.poster ?: "").put("genres", JSONArray(s.genres))
             .put("summary", s.summary).put("weight", s.weight).put("backdrop", s.backdrop ?: "")
-            .put("kind", s.kind).put("year", s.year).put("type", s.tmdbType))
+            .put("kind", s.kind).put("year", s.year).put("type", s.tmdbType)
+            .put("rating", s.rating).put("logo", s.logo ?: "").put("trailer", s.trailer ?: "")
+            .put("tag", s.tag).put("details", s.detailsLoaded))
     }.toString()
 
     fun showsFromJson(t: String): List<Show> = try {
@@ -378,7 +453,12 @@ object Content {
                 genres = (0 until (g?.length() ?: 0)).map { g!!.optString(it) },
                 summary = o.optString("summary"), weight = o.optInt("weight"),
                 backdrop = o.optString("backdrop").ifEmpty { null },
-                kind = o.optString("kind", "Série"), year = o.optString("year"), tmdbType = o.optString("type")
+                kind = o.optString("kind", "Série"), year = o.optString("year"), tmdbType = o.optString("type"),
+                rating = o.optDouble("rating", 0.0),
+                logo = o.optString("logo").ifEmpty { null },
+                trailer = o.optString("trailer").ifEmpty { null },
+                tag = o.optString("tag"),
+                detailsLoaded = o.optBoolean("details")
             )
         }
     } catch (_: Exception) { emptyList() }
@@ -400,69 +480,6 @@ object Content {
             )
         }
     } catch (_: Exception) { emptyList() }
-
-    // ------------------------------------------------------------ Météo (Open-Meteo, sans clé)
-
-    data class Weather(val city: String, val temp: Int, val desc: String, val emoji: String)
-
-    private val weatherCities = listOf(
-        Triple("Abidjan",  5.36,  -4.00),
-        Triple("Paris",   48.85,   2.35),
-        Triple("New York", 40.71, -74.01)
-    )
-
-    fun loadWeather(): List<Weather> = weatherCities.mapNotNull { (name, lat, lon) ->
-        try {
-            val j = JSONObject(String(Net.get(
-                "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
-                "&current=temperature_2m,weathercode&timezone=auto", 500_000
-            )))
-            val cur = j.getJSONObject("current")
-            val temp = cur.getDouble("temperature_2m").toInt()
-            val code = cur.getInt("weathercode")
-            Weather(name, temp, weatherDesc(code), weatherEmoji(code))
-        } catch (_: Exception) { null }
-    }
-
-    private fun weatherDesc(code: Int) = when (code) {
-        0 -> "Ensoleillé"
-        1, 2 -> "Partiellement nuageux"
-        3 -> "Nuageux"
-        45, 48 -> "Brouillard"
-        51, 53, 55 -> "Bruine"
-        61, 63 -> "Pluie légère"
-        65 -> "Pluie forte"
-        71, 73, 75 -> "Neige"
-        80, 81, 82 -> "Averses"
-        95 -> "Orage"
-        else -> "Variable"
-    }
-
-    private fun weatherEmoji(code: Int) = when (code) {
-        0 -> "☀️"
-        1, 2 -> "⛅"
-        3 -> "☁️"
-        45, 48 -> "🌫️"
-        51, 53, 55, 61, 63, 65 -> "🌧️"
-        71, 73, 75 -> "🌨️"
-        80, 81, 82 -> "🌦️"
-        95 -> "⛈️"
-        else -> "🌤️"
-    }
-
-    fun weatherToJson(l: List<Weather>): String = JSONArray().apply {
-        for (w in l) put(JSONObject().put("city", w.city).put("temp", w.temp).put("desc", w.desc).put("emoji", w.emoji))
-    }.toString()
-
-    fun weatherFromJson(t: String): List<Weather> = try {
-        val a = JSONArray(t)
-        (0 until a.length()).map { i ->
-            val o = a.getJSONObject(i)
-            Weather(o.optString("city"), o.optInt("temp"), o.optString("desc"), o.optString("emoji"))
-        }
-    } catch (_: Exception) { emptyList() }
-
-    // ------------------------------------------------------------ Utilitaires
 
     @Suppress("DEPRECATION")
     fun clean(html: String): String =
