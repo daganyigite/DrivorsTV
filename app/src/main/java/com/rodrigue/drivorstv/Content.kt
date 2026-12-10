@@ -202,11 +202,11 @@ object Content {
         }
         val all = found.values.toList()
 
-        // Sur quelle plateforme le regarder (Côte d'Ivoire, sinon France)
+        // Sur quelle plateforme le regarder (Côte d'Ivoire, puis France, puis États-Unis en dernier recours)
         for (s in all.take(20)) {
             try {
                 val res = call("${s.tmdbType}/${s.id}/watch/providers").optJSONObject("results") ?: continue
-                for (region in listOf("CI", "FR")) {
+                for (region in listOf("CI", "FR", "US")) {
                     val flat = res.optJSONObject(region)?.optJSONArray("flatrate") ?: continue
                     for (i in 0 until flat.length()) {
                         val n = platformName(flat.getJSONObject(i).optString("provider_name"))
@@ -301,9 +301,13 @@ object Content {
     // ------------------------------------------------------------ Actualités
 
     val feeds = listOf(
-        "RFI Afrique" to "https://www.rfi.fr/fr/afrique/rss",
-        "RFI" to "https://www.rfi.fr/fr/rss",
-        "France 24" to "https://www.france24.com/fr/rss"
+        "RFI Afrique"   to "https://www.rfi.fr/fr/afrique/rss",
+        "RFI"           to "https://www.rfi.fr/fr/rss",
+        "France 24"     to "https://www.france24.com/fr/rss",
+        "BBC Afrique"   to "https://feeds.bbci.co.uk/afrique/rss.xml",
+        "Jeune Afrique" to "https://www.jeuneafrique.com/feed/",
+        "Le Monde"      to "https://www.lemonde.fr/rss/une.xml",
+        "Sport 24"      to "https://sport24.lefigaro.fr/rss/sport24.xml"
     )
 
     fun loadNews(): List<News> {
@@ -396,6 +400,69 @@ object Content {
             )
         }
     } catch (_: Exception) { emptyList() }
+
+    // ------------------------------------------------------------ Météo (Open-Meteo, sans clé)
+
+    data class Weather(val city: String, val temp: Int, val desc: String, val emoji: String)
+
+    private val weatherCities = listOf(
+        Triple("Abidjan",  5.36,  -4.00),
+        Triple("Paris",   48.85,   2.35),
+        Triple("New York", 40.71, -74.01)
+    )
+
+    fun loadWeather(): List<Weather> = weatherCities.mapNotNull { (name, lat, lon) ->
+        try {
+            val j = JSONObject(String(Net.get(
+                "https://api.open-meteo.com/v1/forecast?latitude=$lat&longitude=$lon" +
+                "&current=temperature_2m,weathercode&timezone=auto", 500_000
+            )))
+            val cur = j.getJSONObject("current")
+            val temp = cur.getDouble("temperature_2m").toInt()
+            val code = cur.getInt("weathercode")
+            Weather(name, temp, weatherDesc(code), weatherEmoji(code))
+        } catch (_: Exception) { null }
+    }
+
+    private fun weatherDesc(code: Int) = when (code) {
+        0 -> "Ensoleillé"
+        1, 2 -> "Partiellement nuageux"
+        3 -> "Nuageux"
+        45, 48 -> "Brouillard"
+        51, 53, 55 -> "Bruine"
+        61, 63 -> "Pluie légère"
+        65 -> "Pluie forte"
+        71, 73, 75 -> "Neige"
+        80, 81, 82 -> "Averses"
+        95 -> "Orage"
+        else -> "Variable"
+    }
+
+    private fun weatherEmoji(code: Int) = when (code) {
+        0 -> "☀️"
+        1, 2 -> "⛅"
+        3 -> "☁️"
+        45, 48 -> "🌫️"
+        51, 53, 55, 61, 63, 65 -> "🌧️"
+        71, 73, 75 -> "🌨️"
+        80, 81, 82 -> "🌦️"
+        95 -> "⛈️"
+        else -> "🌤️"
+    }
+
+    fun weatherToJson(l: List<Weather>): String = JSONArray().apply {
+        for (w in l) put(JSONObject().put("city", w.city).put("temp", w.temp).put("desc", w.desc).put("emoji", w.emoji))
+    }.toString()
+
+    fun weatherFromJson(t: String): List<Weather> = try {
+        val a = JSONArray(t)
+        (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            Weather(o.optString("city"), o.optInt("temp"), o.optString("desc"), o.optString("emoji"))
+        }
+    } catch (_: Exception) { emptyList() }
+
+    // ------------------------------------------------------------ Utilitaires
 
     @Suppress("DEPRECATION")
     fun clean(html: String): String =

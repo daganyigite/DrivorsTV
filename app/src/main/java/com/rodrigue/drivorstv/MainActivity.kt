@@ -56,7 +56,7 @@ class MainActivity : Activity() {
     private val panel = Color.parseColor("#161B23")
     private val fg = Color.parseColor("#F2F4F7")
     private val muted = Color.parseColor("#C9D0DB")
-    private val accent = Color.parseColor("#6EA8FE")
+    private val accent = Color.parseColor("#5B8DEF") // piste 5 : bleu plus profond
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
@@ -69,6 +69,8 @@ class MainActivity : Activity() {
     private var newsLoadedAt = 0L
     private var newsFilter: String? = null
     private var pendingUpdate: Updater.Release? = null
+    private var weather: List<Content.Weather> = emptyList()
+    private var weatherLoadedAt = 0L
 
     private lateinit var scroll: ScrollView
     private lateinit var column: LinearLayout
@@ -95,6 +97,8 @@ class MainActivity : Activity() {
     private var videos: List<Video> = emptyList()
     private var videosLoadedAt = 0L
     private lateinit var myAppsRow: LinearLayout
+    private lateinit var weatherRow: LinearLayout
+    private lateinit var weatherRowTitle: TextView
     private lateinit var heroSource: TextView
     private lateinit var heroTitle: TextView
     private lateinit var heroLine: TextView
@@ -115,7 +119,7 @@ class MainActivity : Activity() {
                 featuredIndex = (featuredIndex + 1) % featured.size
                 showFeatured()
             }
-            handler.postDelayed(this, 9000)
+            handler.postDelayed(this, 12_000) // piste 5 : 12 s au lieu de 9 s
         }
     }
 
@@ -144,6 +148,7 @@ class MainActivity : Activity() {
         restoreCache()
         checkUpdate(manual = false)
         handler.postDelayed(newsTimer, NEWS_EVERY)
+        refreshAll() // piste 6 : chargement parallèle au démarrage
     }
 
     override fun onDestroy() {
@@ -201,6 +206,12 @@ class MainActivity : Activity() {
             if (n.exists()) {
                 news = Content.newsFromJson(n.readText())
                 newsLoadedAt = prefs.getLong("news_at", 0L)
+            }
+            val w = java.io.File(filesDir, "weather.json")
+            if (w.exists()) {
+                weather = Content.weatherFromJson(w.readText())
+                weatherLoadedAt = prefs.getLong("weather_at", 0L)
+                if (weather.isNotEmpty()) fillWeather()
             }
         } catch (_: Exception) {}
     }
@@ -274,13 +285,12 @@ class MainActivity : Activity() {
         super.onResume()
         if (appsDirty) { appsDirty = false; refreshApps() }
         if (this::homeItem.isInitialized) homeItem.text = homeLabel()
-        // (rangée Crunchyroll vide = chargement aussi, même si le reste est récent)
-        if (System.currentTimeMillis() - showsLoadedAt > 3 * 3600_000L || crunchy.isEmpty()) loadShows()
-        if (System.currentTimeMillis() - videosLoadedAt > 3600_000L) loadVideos()
+        // Piste 6 : un seul bloc parallèle au lieu de 3 appels séparés
+        refreshAll()
         // Recherche de mise à jour une fois par jour (pas seulement au démarrage)
         if (System.currentTimeMillis() - prefs.getLong("update_at", 0L) > 12 * 3600_000L) checkUpdate(manual = false)
         handler.removeCallbacks(rotate)
-        handler.postDelayed(rotate, 9000)
+        handler.postDelayed(rotate, 12_000)
     }
 
     override fun onPause() {
@@ -288,7 +298,56 @@ class MainActivity : Activity() {
         handler.removeCallbacks(rotate)
     }
 
-    /** Appui sur le bouton Accueil alors qu'on est déjà dans le lanceur. */
+    // ---------------------------------------------------------------- piste 6 : chargement parallèle
+
+    /** Lance les 3 sources en même temps. Chacune met à jour l'UI dès qu'elle arrive. */
+    private fun refreshAll() {
+        val now = System.currentTimeMillis()
+        val needShows   = now - showsLoadedAt   > 3 * 3600_000L || crunchy.isEmpty()
+        val needVideos  = now - videosLoadedAt  > 3600_000L
+        val needWeather = now - weatherLoadedAt > 3600_000L
+        if (!needShows && !needVideos && !needWeather) return
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(3)
+        if (needShows) pool.submit {
+            val list = try { Content.loadShows(BuildConfig.TMDB_KEY) } catch (_: Exception) { emptyList() }
+            val cr   = try { Content.loadProvider(BuildConfig.TMDB_KEY, 283, "Crunchyroll") } catch (_: Exception) { emptyList() }
+            runOnUiThread {
+                if (cr.isNotEmpty()) crunchy = cr
+                if (list.isNotEmpty()) {
+                    shows = list; showsLoadedAt = System.currentTimeMillis(); saveShows()
+                    featured = list.take(6); featuredIndex = 0
+                }
+                fillSelection(); showFeatured()
+            }
+        }
+        if (needVideos) pool.submit {
+            val l = try { Content.loadYoutube() } catch (_: Exception) { emptyList() }
+            runOnUiThread {
+                if (l.isNotEmpty()) {
+                    videos = l; videosLoadedAt = System.currentTimeMillis()
+                    try {
+                        java.io.File(filesDir, "youtube.json").writeText(Content.videosToJson(l))
+                        prefs.edit().putLong("videos_at", videosLoadedAt).apply()
+                    } catch (_: Exception) {}
+                    fillSelection()
+                }
+            }
+        }
+        if (needWeather) pool.submit {
+            val w = try { Content.loadWeather() } catch (_: Exception) { emptyList() }
+            runOnUiThread {
+                if (w.isNotEmpty()) {
+                    weather = w; weatherLoadedAt = System.currentTimeMillis()
+                    try { java.io.File(filesDir, "weather.json").writeText(Content.weatherToJson(w))
+                        prefs.edit().putLong("weather_at", weatherLoadedAt).apply()
+                    } catch (_: Exception) {}
+                    fillWeather()
+                }
+            }
+        }
+        pool.shutdown()
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         hideQuickPanel()
@@ -341,6 +400,9 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        // Piste 4 : rangée météo
+        weatherRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        weatherRowTitle = rowTitle("Météo").apply { setPadding(0, dp(14), 0, dp(8)); visibility = View.GONE }
         filmsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         seriesRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         filmsTitle = rowTitle("Films du moment").apply { setPadding(0, dp(14), 0, dp(8)); visibility = View.GONE }
@@ -349,9 +411,11 @@ class MainActivity : Activity() {
         youtubeTitle = channelTitle("YouTube", YOUTUBE).apply { visibility = View.GONE }
         crunchyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         crunchyTitle = channelTitle("Crunchyroll", CRUNCHYROLL).apply { visibility = View.GONE }
-        // Ordre : Mes applis, puis les chaînes d'applis (Crunchyroll), puis la sélection
+        // Ordre : Mes applis, Météo, YouTube, Crunchyroll, Sélection
         homeRows.addView(rowTitle("Mes applis"))
         homeRows.addView(hScroll(myAppsRow))
+        homeRows.addView(weatherRowTitle)
+        homeRows.addView(hScroll(weatherRow))
         homeRows.addView(youtubeTitle)
         homeRows.addView(hScroll(youtubeRow))
         homeRows.addView(crunchyTitle)
@@ -415,6 +479,22 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(48), dp(18), dp(48), 0)
         }
+
+        // Piste 7 : bouton profil (appui long → menu)
+        val profileBtn = TextView(this).apply {
+            val p = Profiles.active(prefs)
+            text = p.name.take(1).uppercase()
+            setTextColor(accent)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#1A2340"), 99)
+            isFocusable = true
+            setOnLongClickListener { showProfileMenu(); true }
+            setOnClickListener { showProfileMenu() }
+            focusEffect(this, ring = true)
+        }
+        bar.addView(profileBtn, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
 
         // Pilule : Rechercher, Accueil, Canal+, News, Applis
         val nav = pillBox()
@@ -517,7 +597,7 @@ class MainActivity : Activity() {
             setTextColor(fg); textSize = 15f; typeface = Typeface.DEFAULT_BOLD
         }
         heroTitle = TextView(this).apply {
-            setTextColor(fg); textSize = 38f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg); textSize = 42f; typeface = Typeface.DEFAULT_BOLD // piste 5 : 42 sp
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(4), 0, dp(4))
         }
@@ -724,7 +804,11 @@ class MainActivity : Activity() {
         if (from == to) return
         l.add(to, l.removeAt(from))
         apps = l
-        prefs.edit().putString("app_order", l.joinToString(",") { it.pkg }).apply()
+        val order = l.joinToString(",") { it.pkg }
+        prefs.edit().putString("app_order", order).apply()
+        // piste 7 : mémoriser l'ordre dans le profil actif
+        val active = Profiles.active(prefs)
+        Profiles.save(prefs, active.copy(appOrder = l.map { it.pkg }))
         rebuildAppRows()
         refocusApp(a.pkg)
     }
@@ -777,41 +861,7 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- films et séries
-
-    private fun loadShows() {
-        Thread {
-            val list = try { Content.loadShows(BuildConfig.TMDB_KEY) } catch (_: Exception) { emptyList() }
-            val cr = try { Content.loadProvider(BuildConfig.TMDB_KEY, 283, "Crunchyroll") } catch (_: Exception) { emptyList() }
-            runOnUiThread {
-                if (cr.isNotEmpty()) crunchy = cr
-                if (list.isNotEmpty()) {
-                    shows = list
-                    showsLoadedAt = System.currentTimeMillis()
-                    saveShows()
-                    featured = list.take(6)
-                    featuredIndex = 0
-                }
-                fillSelection()
-                showFeatured()
-            }
-        }.start()
-    }
-
-    private fun loadVideos() {
-        Thread {
-            val l = try { Content.loadYoutube() } catch (_: Exception) { emptyList() }
-            runOnUiThread {
-                if (l.isNotEmpty()) {
-                    videos = l; videosLoadedAt = System.currentTimeMillis()
-                    try {
-                        java.io.File(filesDir, "youtube.json").writeText(Content.videosToJson(l))
-                        prefs.edit().putLong("videos_at", videosLoadedAt).apply()
-                    } catch (_: Exception) {}
-                    fillSelection()
-                }
-            }
-        }.start()
-    }
+    // loadShows et loadVideos remplacés par refreshAll() — piste 6
 
     /** Ouvre la vidéo directement dans l'appli YouTube de la télé. */
     private fun openVideo(v: Video) {
@@ -824,6 +874,97 @@ class MainActivity : Activity() {
 
     private fun findApp(pkg: String, name: String): App? =
         apps.firstOrNull { it.pkg == pkg } ?: apps.firstOrNull { it.label.contains(name, ignoreCase = true) }
+
+    // ---------------------------------------------------------------- piste 4 : météo
+
+    private fun fillWeather() {
+        weatherRow.removeAllViews()
+        for (w in weather) weatherRow.addView(weatherCard(w))
+        val visible = weather.isNotEmpty()
+        weatherRowTitle.visibility = if (visible) View.VISIBLE else View.GONE
+        (weatherRow.parent as? View)?.visibility = weatherRowTitle.visibility
+    }
+
+    private fun weatherCard(w: Content.Weather): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rounded(panel, 14)
+            isFocusable = true
+            clipToOutline = true
+        }
+        card.addView(TextView(this).apply { text = w.emoji; textSize = 28f })
+        card.addView(TextView(this).apply {
+            text = w.city; setTextColor(fg); textSize = 13f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, 0)
+        })
+        card.addView(TextView(this).apply {
+            text = "${w.temp}°"; setTextColor(fg); textSize = 36f; typeface = Typeface.DEFAULT_BOLD
+        })
+        card.addView(TextView(this).apply {
+            text = w.desc; setTextColor(muted); textSize = 11f
+        })
+        focusEffect(card, ring = true, radius = 14)
+        card.layoutParams = LinearLayout.LayoutParams(dp(160), WRAP).apply { marginEnd = dp(14) }
+        return card
+    }
+
+    // ---------------------------------------------------------------- piste 7 : profils
+
+    private fun showProfileMenu() {
+        val profiles = Profiles.list(prefs)
+        val active = Profiles.active(prefs)
+        val names = profiles.map {
+            if (it.id == active.id) "● ${it.name}" else "  ${it.name}"
+        }.toMutableList()
+        names.add("+ Nouveau profil")
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Profils")
+            .setItems(names.toTypedArray()) { _, i ->
+                if (i < profiles.size) switchProfile(profiles[i])
+                else createProfile()
+            }
+            .setNegativeButton("Annuler", null)
+            .show()
+    }
+
+    private fun switchProfile(p: Profile) {
+        Profiles.switch(prefs, p.id)
+        // Restaurer les préférences du profil
+        val edit = prefs.edit()
+        edit.putString("app_order", p.appOrder.joinToString(","))
+        if (p.canalPkg.isNotEmpty()) edit.putString("canal_pkg", p.canalPkg)
+        edit.apply()
+        newsFilter = p.newsFilter.ifEmpty { null }
+        apps = loadApps()
+        rebuildAppRows()
+        canalTab.text = canalLabel()
+        toast("Profil : ${p.name}")
+    }
+
+    private fun createProfile() {
+        val input = android.widget.EditText(this).apply {
+            hint = "Nom du profil"
+            setTextColor(fg)
+            setHintTextColor(muted)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Nouveau profil")
+            .setView(input)
+            .setPositiveButton("Créer") { _, _ ->
+                val name = input.text.toString().trim().ifEmpty { "Profil" }
+                val p = Profile(
+                    id       = Profiles.newId(),
+                    name     = name,
+                    appOrder = (prefs.getString("app_order", "") ?: "").split(',').filter { it.isNotEmpty() },
+                    canalPkg = prefs.getString("canal_pkg", "") ?: ""
+                )
+                Profiles.save(prefs, p)
+                switchProfile(p)
+            }
+            .setNegativeButton("Annuler", null)
+            .show()
+    }
 
     private fun fillSelection() {
         // YouTube : dernières vidéos des chaînes choisies
@@ -1124,7 +1265,7 @@ class MainActivity : Activity() {
         Images.load(s.poster, card, 300)
         card.contentDescription = s.name + if (s.platform.isNotEmpty()) " sur ${s.platform}" else ""
         focusEffect(card, ring = true, radius = 12)
-        card.layoutParams = LinearLayout.LayoutParams(dp(98), dp(140)).apply { marginEnd = dp(12) }
+        card.layoutParams = LinearLayout.LayoutParams(dp(110), dp(158)).apply { marginEnd = dp(12) } // piste 5
         return card
     }
 
@@ -1171,8 +1312,8 @@ class MainActivity : Activity() {
             v.foreground = if (f) GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setStroke(dp(3), fg) } else null
             label.visibility = if (f) View.VISIBLE else View.INVISIBLE
         }
-        box.addView(img, LinearLayout.LayoutParams(dp(200), dp(112)))
-        box.addView(label, LinearLayout.LayoutParams(dp(200), WRAP))
+        box.addView(img, LinearLayout.LayoutParams(dp(220), dp(124))) // piste 5
+        box.addView(label, LinearLayout.LayoutParams(dp(220), WRAP))
         box.layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dp(16) }
         return box
     }
@@ -1245,7 +1386,7 @@ class MainActivity : Activity() {
         focusEffect(circle, ring = true, oval = true)
 
         if (!withLabel) {
-            circle.layoutParams = LinearLayout.LayoutParams(dp(69), dp(69)).apply {
+            circle.layoutParams = LinearLayout.LayoutParams(dp(76), dp(76)).apply { // piste 5
                 marginEnd = dp(18)
             }
             return circle
@@ -1255,7 +1396,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
         }
-        cell.addView(circle, LinearLayout.LayoutParams(dp(69), dp(69)))
+        cell.addView(circle, LinearLayout.LayoutParams(dp(76), dp(76))) // piste 5
         cell.addView(TextView(this).apply {
             text = a.label
             setTextColor(muted)
