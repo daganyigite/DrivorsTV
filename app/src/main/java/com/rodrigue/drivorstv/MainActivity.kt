@@ -224,14 +224,13 @@ class MainActivity : Activity() {
                 if (l.isNotEmpty()) {
                     shows = l; featured = l.take(6); featuredIndex = 0
                     showsLoadedAt = prefs.getLong("shows_at", 0L)
-                    fillSelection(); showFeatured()
+                    showFeatured() // les rangées sont remplies quand la liste des applis est prête (refreshApps)
                 }
             }
             val y = java.io.File(filesDir, "youtube.json")
             if (y.exists()) {
                 videos = Content.videosFromJson(y.readText())
                 videosLoadedAt = prefs.getLong("videos_at", 0L)
-                if (videos.isNotEmpty()) fillSelection()
             }
             val n = java.io.File(filesDir, "news.json")
             if (n.exists()) {
@@ -1022,13 +1021,17 @@ class MainActivity : Activity() {
         return true
     }
 
+    /** La liste des applis (icônes, bannières…) est lue en arrière-plan : l'écran s'affiche sans attendre. */
     private fun refreshApps() {
-        apps = loadApps()
-        canalTab.text = canalLabel()
-
-        rebuildAppRows()
-
-        fillSelection()
+        Thread {
+            val l = try { loadApps() } catch (_: Exception) { return@Thread }
+            runOnUiThread {
+                apps = l
+                canalTab.text = canalLabel()
+                rebuildAppRows()
+                fillSelection()
+            }
+        }.start()
     }
 
     // ---------------------------------------------------------------- films et séries

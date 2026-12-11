@@ -2,6 +2,7 @@ package com.rodrigue.drivorstv
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 
 /**
@@ -12,10 +13,25 @@ import android.view.accessibility.AccessibilityEvent
  */
 class HomeRedirectService : AccessibilityService() {
 
+    /**
+     * Allumage de la télé : l'accueil Google s'affiche AVANT que ce service démarre, donc on ne le
+     * voit pas s'ouvrir et la télé restait sur Google TV. Dès que le service est prêt après
+     * l'allumage, on ouvre Drivors TV directement (seulement juste après l'allumage, pour ne
+     * jamais passer devant un film si le service redémarre plus tard).
+     */
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        if (SystemClock.elapsedRealtime() < 5 * 60_000L) openDrivors()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
         if (pkg !in GOOGLE_HOMES) return
+        openDrivors()
+    }
+
+    private fun openDrivors() {
         if (!getSharedPreferences("drivors", MODE_PRIVATE).getBoolean(PREF, false)) return
         try {
             startActivity(
