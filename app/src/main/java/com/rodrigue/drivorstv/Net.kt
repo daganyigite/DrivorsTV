@@ -142,7 +142,9 @@ object Images {
 
     /** Garde au plus ~80 Mo d'images sur la télé (les plus anciennes partent d'abord). */
     private fun prune() {
-        val files = dir?.listFiles()?.sortedBy { it.lastModified() } ?: return
+        // Dates relevées une seule fois : une image chargée pendant le tri change sa date,
+        // et un tri sur des dates qui bougent fait planter l'appli.
+        val files = dir?.listFiles()?.map { it to it.lastModified() }?.sortedBy { it.second }?.map { it.first } ?: return
         var total = files.sumOf { it.length() }
         for (f in files) {
             if (total < 60L * 1024 * 1024) break
