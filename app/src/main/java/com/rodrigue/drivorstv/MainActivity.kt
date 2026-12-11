@@ -94,6 +94,7 @@ class MainActivity : Activity() {
     private lateinit var heroMore: TextView
     private var dotFill: View? = null
     private var resumed = false
+    private var showsTriedAt = 0L
     private lateinit var bgDim: View
     private lateinit var homeRows: LinearLayout
     private lateinit var appsPage: LinearLayout
@@ -292,7 +293,11 @@ class MainActivity : Activity() {
         if (appsDirty) { appsDirty = false; refreshApps() }
         if (this::homeItem.isInitialized) homeItem.text = homeLabel()
         // (rangée Crunchyroll vide = chargement aussi, même si le reste est récent)
-        if (System.currentTimeMillis() - showsLoadedAt > 3 * 3600_000L || crunchy.isEmpty()) loadShows()
+        // (au plus une tentative toutes les 10 minutes, pour ne pas tout recharger à chaque retour)
+        val now = System.currentTimeMillis()
+        if ((now - showsLoadedAt > 3 * 3600_000L || crunchy.isEmpty()) && now - showsTriedAt > 10 * 60_000L) {
+            showsTriedAt = now; loadShows()
+        }
         if (System.currentTimeMillis() - videosLoadedAt > 3600_000L) loadVideos()
         // Recherche de mise à jour une fois par jour (pas seulement au démarrage)
         if (System.currentTimeMillis() - prefs.getLong("update_at", 0L) > 12 * 3600_000L) checkUpdate(manual = false)
@@ -320,7 +325,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         // Un écran d'accueil ne se ferme pas avec Retour.
         when {
-            detail.visibility == View.VISIBLE -> detail.visibility = View.GONE
+            detail.visibility == View.VISIBLE -> closeDetail()
             quickPanel.visibility == View.VISIBLE -> hideQuickPanel()
             currentTab != TAB_HOME -> { selectTab(TAB_HOME); tabs[TAB_HOME].requestFocus() }
             else -> scroll.smoothScrollTo(0, 0)
@@ -392,7 +397,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         appsPage.addView(rowTitle("Toutes les applis"))
-        appsGrid = GridLayout(this).apply { columnCount = 8 }
+        appsGrid = GridLayout(this).apply { columnCount = 8; clipChildren = false; clipToPadding = false }
         appsPage.addView(appsGrid)
         column.addView(appsPage)
 
@@ -418,7 +423,11 @@ class MainActivity : Activity() {
         quickPanel = buildQuickPanel()
         root.addView(quickPanel, FrameLayout.LayoutParams(dp(300), MATCH, Gravity.END))
 
-        detail = FrameLayout(this).apply {
+        // La sélection ne sort jamais de la fiche ouverte (seul Retour la ferme)
+        detail = object : FrameLayout(this) {
+            override fun focusSearch(focused: View?, direction: Int): View? =
+                super.focusSearch(focused, direction)?.takeIf { isIn(it, this) } ?: focused
+        }.apply {
             setBackgroundColor(Color.argb(235, 11, 14, 20))
             visibility = View.GONE
             isClickable = true
@@ -511,6 +520,13 @@ class MainActivity : Activity() {
                 intArrayOf(0x000B0E14, 0x990B0E14.toInt(), 0xF20B0E14.toInt())
             )
         }, FrameLayout.LayoutParams(MATCH, MATCH).apply { topMargin = dp(230) })
+        // voile en haut : l'heure et la barre restent lisibles sur une image très claire
+        layer.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(0x990B0E14.toInt(), 0x000B0E14)
+            )
+        }, FrameLayout.LayoutParams(MATCH, dp(110)))
         // lueur aux couleurs du film affiché, sous les rangées
         ambient = View(this).apply {
             background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0, 0))
@@ -548,7 +564,7 @@ class MainActivity : Activity() {
         heroLogo = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_START
             adjustViewBounds = true
-            maxHeight = dp(84)
+            maxHeight = dp(72)
             maxWidth = dp(400)
             visibility = View.GONE
         }
@@ -627,7 +643,11 @@ class MainActivity : Activity() {
     }
 
     private fun buildQuickPanel(): LinearLayout {
-        val p = LinearLayout(this).apply {
+        // Tout en bas (ou en haut) de la liste, la sélection reste dans le panneau au lieu de sauter sur la page
+        val p = object : LinearLayout(this) {
+            override fun focusSearch(focused: View?, direction: Int): View? =
+                super.focusSearch(focused, direction)?.takeIf { isIn(it, this) } ?: focused
+        }.apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(0xD9161B23.toInt(), 0xF2161B23.toInt()))
             setPadding(dp(22), dp(24), dp(22), dp(18))
@@ -772,8 +792,11 @@ class MainActivity : Activity() {
         val v: View? = if (currentTab == TAB_APPS) (appsGrid.getChildAt(i) as? ViewGroup)?.getChildAt(0) else myAppsRow.getChildAt(i)
         v?.post {
             v.requestFocus()
-            if (movingPkg == pkg) v.foreground = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL; setStroke(dp(4), Color.parseColor("#F5A524"))
+            // orange pendant le déplacement, anneau normal de sélection une fois validé
+            val moving = movingPkg == pkg
+            v.foreground = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dp(if (moving) 4 else 3), if (moving) Color.parseColor("#F5A524") else accent)
             }
         }
     }
@@ -817,8 +840,10 @@ class MainActivity : Activity() {
                     shows = list
                     showsLoadedAt = System.currentTimeMillis()
                     saveShows()
+                    // La bannière reste sur le titre affiché s'il fait encore partie de la sélection
+                    val current = featured.getOrNull(featuredIndex)
                     featured = list.take(6)
-                    featuredIndex = 0
+                    featuredIndex = featured.indexOfFirst { current != null && it.id == current.id && it.tmdbType == current.tmdbType }.coerceAtLeast(0)
                 }
                 fillSelection()
                 showFeatured()
@@ -916,6 +941,12 @@ class MainActivity : Activity() {
         featured.getOrNull((featuredIndex + 1) % featured.size)?.let {
             Images.preload(it.backdrop ?: it.poster, 1280)
             Images.preload(it.logo, 600, alpha = true)
+            ensureDetails(it) { Images.preload(it.logo, 600, alpha = true) }
+        }
+        // Logo, note et bande-annonce manquants (ancienne copie locale) : on les cherche, puis la bannière se complète
+        ensureDetails(s) {
+            refreshHeroDetails(s)
+            if (detail.visibility == View.VISIBLE && detail.tag === s) openShow(s)
         }
 
         heroSource.text = s.platform.ifEmpty { "Tendance" }.uppercase()
@@ -962,6 +993,39 @@ class MainActivity : Activity() {
         }
         animateHeroText()
         scheduleRotate()
+    }
+
+    /** Charge une seule fois logo, note et bande-annonce d'un titre, puis appelle done() sur l'écran. */
+    private fun ensureDetails(s: Show, done: () -> Unit) {
+        if (s.detailsLoaded || s.tmdbType.isEmpty() || BuildConfig.TMDB_KEY.isBlank()) return
+        s.detailsLoaded = true
+        Thread {
+            val ok = try { Content.loadDetails(BuildConfig.TMDB_KEY, s); true } catch (_: Exception) { false }
+            runOnUiThread {
+                if (!ok) { s.detailsLoaded = false; return@runOnUiThread }
+                saveShows()
+                done()
+            }
+        }.start()
+    }
+
+    /** Complète la bannière affichée sans la relancer (pas de nouvelle animation). */
+    private fun refreshHeroDetails(s: Show) {
+        if (featured.getOrNull(featuredIndex) !== s) return
+        fillInfo(heroInfo, s)
+        val hadFocus = heroText.findFocus()
+        heroTrailer.visibility = if (s.trailer != null) View.VISIBLE else View.GONE
+        if (hadFocus != null && hadFocus.visibility != View.VISIBLE) heroButtons().firstOrNull()?.requestFocus()
+        heroLogo.tag = s.logo
+        if (s.logo != null) Images.get(s.logo, 600, alpha = true) { bmp ->
+            if (bmp != null && heroLogo.tag == s.logo && featured.getOrNull(featuredIndex) === s) {
+                heroLogo.setImageBitmap(bmp)
+                heroLogo.alpha = 0f
+                heroLogo.visibility = View.VISIBLE
+                heroTitle.visibility = View.GONE
+                heroLogo.animate().alpha(1f).setStartDelay(0).setDuration(400).start()
+            }
+        }
     }
 
     /** Ligne d'infos : étiquette « Nouveau », note ★, type · année · genres. */
@@ -1076,18 +1140,18 @@ class MainActivity : Activity() {
         typeface = Typeface.DEFAULT_BOLD
         setPadding(dp(if (primary) 22 else 18), dp(9), dp(if (primary) 22 else 18), dp(9))
         isFocusable = true
-        background = if (primary) rounded(0xE6FFFFFF.toInt(), 99) else glass()
-        setTextColor(if (primary) bg else fg)
+        background = if (primary) rounded(0x59FFFFFF, 99) else glass()
+        setTextColor(fg)
         setOnClickListener { action() }
         setOnFocusChangeListener { v, f ->
             v.animate().scaleX(if (f) 1.08f else 1f).scaleY(if (f) 1.08f else 1f).setStartDelay(0).setDuration(120).start()
             v.elevation = if (f) dp(8).toFloat() else 0f
             v.background = when {
                 f -> rounded(Color.WHITE, 99)
-                primary -> rounded(0xE6FFFFFF.toInt(), 99)
+                primary -> rounded(0x59FFFFFF, 99)
                 else -> glass()
             }
-            setTextColor(if (f || primary) bg else fg)
+            setTextColor(if (f) bg else fg)
             handler.post { scheduleRotate() }
         }
         setOnKeyListener { v, code, ev ->
@@ -1143,8 +1207,26 @@ class MainActivity : Activity() {
         if (s.platform.isEmpty() || !openPlatform(s)) openShow(s)
     }
 
+    /** Élément sélectionné avant d'ouvrir une fiche ou le panneau : on y revient à la fermeture. */
+    private var returnFocus: View? = null
+
+    private fun rememberFocus() {
+        if (detail.visibility != View.VISIBLE && quickPanel.visibility != View.VISIBLE) returnFocus = currentFocus
+    }
+
+    private fun restoreFocus() {
+        returnFocus?.takeIf { it.isShown }?.requestFocus()
+        returnFocus = null
+    }
+
+    private fun closeDetail() {
+        detail.visibility = View.GONE
+        restoreFocus()
+    }
+
     /** Fiche du film ou de la série, en plein écran, dans le même style que la bannière. */
     private fun openShow(s: Show) {
+        rememberFocus()
         detail.removeAllViews()
         detail.tag = s
         val back = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
@@ -1208,7 +1290,7 @@ class MainActivity : Activity() {
             val tr = heroButton("Bande-annonce", nav = false) { openTrailer(key) }
             buttons.addView(tr, wrapParams(end = 12)); if (first == null) first = tr
         }
-        val close = heroButton("Fermer", nav = false) { detail.visibility = View.GONE }
+        val close = heroButton("Fermer", nav = false) { closeDetail() }
         buttons.addView(close)
         col.addView(buttons, wrapParams().apply { topMargin = dp(20) })
         detail.addView(col, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -1217,13 +1299,7 @@ class MainActivity : Activity() {
         f.post { f.requestFocus() }
 
         // Logo, note et bande-annonce pas encore chargés pour ce titre : on les cherche, puis la fiche se met à jour
-        if (!s.detailsLoaded && s.tmdbType.isNotEmpty() && BuildConfig.TMDB_KEY.isNotBlank()) {
-            s.detailsLoaded = true
-            Thread {
-                try { Content.loadDetails(BuildConfig.TMDB_KEY, s) } catch (_: Exception) {}
-                runOnUiThread { if (detail.visibility == View.VISIBLE && detail.tag === s) openShow(s) }
-            }.start()
-        }
+        ensureDetails(s) { if (detail.visibility == View.VISIBLE && detail.tag === s) openShow(s) }
     }
 
     // ---------------------------------------------------------------- actualités
@@ -1245,7 +1321,7 @@ class MainActivity : Activity() {
 
     private fun showNews() {
         newsList.removeAllViews()
-        val shown = news.filter { newsFilter == null || it.source == newsFilter }
+        val shown = if (newsFilter == null) news.take(60) else news.filter { it.source == newsFilter }
         if (shown.isEmpty()) {
             newsList.addView(infoText(
                 if (news.isEmpty()) "Impossible de charger les actualités. Vérifie la connexion internet."
@@ -1323,6 +1399,7 @@ class MainActivity : Activity() {
 
     /** Fiche de l'article, lisible directement sur la télé. */
     private fun openNews(n: News) {
+        rememberFocus()
         detail.removeAllViews()
         detail.tag = null
         val card = LinearLayout(this).apply {
@@ -1353,7 +1430,7 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.25f)
         })
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(16), 0, 0) }
-        val close = actionButton("Fermer") { detail.visibility = View.GONE }
+        val close = actionButton("Fermer") { closeDetail() }
         buttons.addView(close, wrapParams(end = 12))
         val view = Intent(Intent.ACTION_VIEW, Uri.parse(n.link))
         if (n.link.startsWith("https://") && view.resolveActivity(packageManager) != null) {
@@ -1525,13 +1602,14 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(6), dp(8), dp(6), dp(8))
+            clipChildren = false; clipToPadding = false // l'appli agrandie n'est pas coupée
         }
         cell.addView(circle, LinearLayout.LayoutParams(dp(69), dp(69)))
         cell.addView(TextView(this).apply {
             text = a.label
             setTextColor(muted)
             textSize = 11f
-            maxLines = 1
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
         }, LinearLayout.LayoutParams(dp(92), WRAP).apply { topMargin = dp(6) })
         return cell
@@ -1613,7 +1691,14 @@ class MainActivity : Activity() {
         setPadding(0, dp(4), 0, dp(8))
     }
 
-    private fun hScroll(content: View) = HorizontalScrollView(this).apply {
+    private fun hScroll(content: View) = object : HorizontalScrollView(this) {
+        // ◀ ▶ au bout d'une rangée : on reste au bout, sans sauter dans la rangée du dessus ou du dessous
+        override fun focusSearch(focused: View?, direction: Int): View? {
+            val next = super.focusSearch(focused, direction)
+            val sideways = direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT
+            return if (sideways && next != null && !isIn(next, this)) focused else next
+        }
+    }.apply {
         isHorizontalScrollBarEnabled = false
         // de la marge autour : une carte agrandie (sélection) n'est jamais coupée
         setPadding(dp(8), dp(10), dp(8), dp(10))
@@ -1660,13 +1745,14 @@ class MainActivity : Activity() {
     }
 
     private fun showQuickPanel() {
+        rememberFocus()
         quickPanel.visibility = View.VISIBLE
         val list = (quickPanel.getChildAt(1) as ScrollView).getChildAt(0) as LinearLayout
         list.getChildAt(0)?.requestFocus()
     }
 
     private fun hideQuickPanel() {
-        if (quickPanel.visibility == View.VISIBLE) quickPanel.visibility = View.GONE
+        if (quickPanel.visibility == View.VISIBLE) { quickPanel.visibility = View.GONE; restoreFocus() }
     }
 
     // ---------------------------------------------------------------- raccourci Canal+

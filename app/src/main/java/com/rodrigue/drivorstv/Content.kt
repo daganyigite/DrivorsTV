@@ -385,9 +385,11 @@ object Content {
                 }
             }).flatMap { it.get() }
         } finally { pool.shutdown() }
+        // Jusqu'à 15 articles par source : une source qui publie peu (Sport…) n'est pas évincée par les autres
         return all.distinctBy { it.title.lowercase() }
+            .groupBy { it.source }.values
+            .flatMap { l -> l.sortedByDescending { it.date?.time ?: 0L }.take(15) }
             .sortedByDescending { it.date?.time ?: 0L }
-            .take(60)
     }
 
     private fun parseRss(source: String, bytes: ByteArray): List<News> {
