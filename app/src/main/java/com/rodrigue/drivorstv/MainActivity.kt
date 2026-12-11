@@ -27,6 +27,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.FocusFinder
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -426,7 +427,7 @@ class MainActivity : Activity() {
         // La sélection ne sort jamais de la fiche ouverte (seul Retour la ferme)
         detail = object : FrameLayout(this) {
             override fun focusSearch(focused: View?, direction: Int): View? =
-                super.focusSearch(focused, direction)?.takeIf { isIn(it, this) } ?: focused
+                FocusFinder.getInstance().findNextFocus(this, focused, direction) ?: focused
         }.apply {
             setBackgroundColor(Color.argb(235, 11, 14, 20))
             visibility = View.GONE
@@ -437,7 +438,13 @@ class MainActivity : Activity() {
     }
 
     private fun buildTopBar(): View {
-        val bar = LinearLayout(this).apply {
+        // ◀ ▶ au bout de la barre : on reste dans la barre, sans descendre sur les applis
+        val bar = object : LinearLayout(this) {
+            override fun focusSearch(focused: View?, direction: Int): View? {
+                if (direction != View.FOCUS_LEFT && direction != View.FOCUS_RIGHT) return super.focusSearch(focused, direction)
+                return FocusFinder.getInstance().findNextFocus(this, focused, direction) ?: focused
+            }
+        }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(48), dp(18), dp(48), 0)
@@ -646,10 +653,10 @@ class MainActivity : Activity() {
         // Tout en bas (ou en haut) de la liste, la sélection reste dans le panneau au lieu de sauter sur la page
         val p = object : LinearLayout(this) {
             override fun focusSearch(focused: View?, direction: Int): View? =
-                super.focusSearch(focused, direction)?.takeIf { isIn(it, this) } ?: focused
+                FocusFinder.getInstance().findNextFocus(this, focused, direction) ?: focused
         }.apply {
             orientation = LinearLayout.VERTICAL
-            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(0xD9161B23.toInt(), 0xF2161B23.toInt()))
+            background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(0xF5161B23.toInt(), 0xFA161B23.toInt()))
             setPadding(dp(22), dp(24), dp(22), dp(18))
             visibility = View.GONE
             elevation = dp(12).toFloat()
@@ -1321,7 +1328,7 @@ class MainActivity : Activity() {
 
     private fun showNews() {
         newsList.removeAllViews()
-        val shown = if (newsFilter == null) news.take(60) else news.filter { it.source == newsFilter }
+        val shown = if (newsFilter == null) news.distinctBy { it.title.lowercase() }.take(60) else news.filter { it.source == newsFilter }
         if (shown.isEmpty()) {
             newsList.addView(infoText(
                 if (news.isEmpty()) "Impossible de charger les actualités. Vérifie la connexion internet."
@@ -1694,9 +1701,9 @@ class MainActivity : Activity() {
     private fun hScroll(content: View) = object : HorizontalScrollView(this) {
         // ◀ ▶ au bout d'une rangée : on reste au bout, sans sauter dans la rangée du dessus ou du dessous
         override fun focusSearch(focused: View?, direction: Int): View? {
-            val next = super.focusSearch(focused, direction)
             val sideways = direction == View.FOCUS_LEFT || direction == View.FOCUS_RIGHT
-            return if (sideways && next != null && !isIn(next, this)) focused else next
+            if (!sideways) return super.focusSearch(focused, direction)
+            return FocusFinder.getInstance().findNextFocus(this, focused, direction) ?: focused
         }
     }.apply {
         isHorizontalScrollBarEnabled = false

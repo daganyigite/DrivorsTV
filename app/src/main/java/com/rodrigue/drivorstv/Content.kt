@@ -385,8 +385,8 @@ object Content {
                 }
             }).flatMap { it.get() }
         } finally { pool.shutdown() }
-        // Jusqu'à 15 articles par source : une source qui publie peu (Sport…) n'est pas évincée par les autres
-        return all.distinctBy { it.title.lowercase() }
+        // Jusqu'à 15 articles par source ; un article présent dans deux sources (RFI et Sport) reste dans les deux
+        return all.distinctBy { it.source + "|" + it.title.lowercase() }
             .groupBy { it.source }.values
             .flatMap { l -> l.sortedByDescending { it.date?.time ?: 0L }.take(15) }
             .sortedByDescending { it.date?.time ?: 0L }
