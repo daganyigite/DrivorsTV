@@ -8,6 +8,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Installer les nouvelles versions de Drivors TV depuis l'app -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- État du Wi-Fi / câble (barre du haut) et du Bluetooth (réglages rapides) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
 
     <!-- Pour voir toutes les applis installées sur la télé -->
     <queries>

@@ -10,6 +10,11 @@ import android.view.animation.LinearInterpolator
 import java.util.Locale
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -54,7 +59,8 @@ class MainActivity : Activity() {
         val pkg: String,
         val icon: Drawable,
         val banner: Drawable?,
-        val launch: Intent
+        val launch: Intent,
+        val installed: Long = 0L
     )
 
     // Couleurs de la maquette
@@ -64,6 +70,17 @@ class MainActivity : Activity() {
     private val fg = Color.parseColor("#F2F4F7")
     private val muted = Color.parseColor("#C9D0DB")
     private val accent = Color.parseColor("#6EA8FE")
+
+    // Police des titres et des boutons : Outfit (libre, SIL OFL), le reste en Roboto
+    private val titleFont by lazy { outfit(700) }
+    private val labelFont by lazy { outfit(600) }
+    private val softFont by lazy { outfit(500) }
+
+    private fun outfit(weight: Int): Typeface = try {
+        if (Build.VERSION.SDK_INT >= 26)
+            Typeface.Builder(assets, "fonts/outfit.ttf").setFontVariationSettings("'wght' $weight").build()
+        else Typeface.DEFAULT_BOLD
+    } catch (_: Exception) { Typeface.DEFAULT_BOLD }
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var prefs: SharedPreferences
@@ -257,7 +274,7 @@ class MainActivity : Activity() {
     private fun snapScroll(v: View) {
         if (isIn(v, topBar)) { scroll.smoothScrollTo(0, 0); return }
         if (!isIn(v, column)) return
-        if (isIn(v, heroBox) || isIn(v, newsChips)) { scroll.smoothScrollTo(0, 0); return }
+        if (isIn(v, heroBox) || isIn(v, newsChips) || isIn(v, sortChips)) { scroll.smoothScrollTo(0, 0); return }
         val container: ViewGroup = listOf<ViewGroup>(homeRows, newsList, appsGrid).firstOrNull { isIn(v, it) } ?: return
         var c: View = v
         while (c.parent !== container) c = c.parent as? View ?: return
@@ -292,7 +309,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (appsDirty) { appsDirty = false; refreshApps() }
-        if (this::homeItem.isInitialized) homeItem.text = homeLabel()
+        if (this::homeItem.isInitialized) refreshHomeRow()
         // (rangée Crunchyroll vide = chargement aussi, même si le reste est récent)
         // (au plus une tentative toutes les 10 minutes, pour ne pas tout recharger à chaque retour)
         val now = System.currentTimeMillis()
@@ -352,7 +369,7 @@ class MainActivity : Activity() {
         scroll.addView(column)
 
         heroBox = buildHero()
-        column.addView(heroBox, LinearLayout.LayoutParams(MATCH, dp(320)))
+        column.addView(heroBox, LinearLayout.LayoutParams(MATCH, dp(344)))
 
         homeRows = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -398,7 +415,8 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         appsPage.addView(rowTitle("Toutes les applis"))
-        appsGrid = GridLayout(this).apply { columnCount = 8; clipChildren = false; clipToPadding = false }
+        appsPage.addView(hScroll(buildSortChips()))
+        appsGrid = GridLayout(this).apply { columnCount = 7; clipChildren = false; clipToPadding = false }
         appsPage.addView(appsGrid)
         column.addView(appsPage)
 
@@ -422,7 +440,7 @@ class MainActivity : Activity() {
         root.addView(topBar, FrameLayout.LayoutParams(MATCH, WRAP))
 
         quickPanel = buildQuickPanel()
-        root.addView(quickPanel, FrameLayout.LayoutParams(dp(300), MATCH, Gravity.END))
+        root.addView(quickPanel, FrameLayout.LayoutParams(dp(330), MATCH, Gravity.END))
 
         // La sélection ne sort jamais de la fiche ouverte (seul Retour la ferme)
         detail = object : FrameLayout(this) {
@@ -479,8 +497,8 @@ class MainActivity : Activity() {
         updatePill = TextView(this).apply {
             text = "Mise à jour"
             setTextColor(bg)
-            textSize = 13f
-            typeface = Typeface.DEFAULT_BOLD
+            textSize = 14f
+            typeface = labelFont
             setPadding(dp(14), dp(7), dp(14), dp(7))
             background = rounded(accent, 99)
             isFocusable = true
@@ -490,21 +508,72 @@ class MainActivity : Activity() {
         }
         bar.addView(updatePill, wrapParams(end = 14))
 
-        bar.addView(TextClock(this).apply {
+        // Pilule d'état (non sélectionnable) : réseau, heure, Drivors TV
+        val status = pillBox().apply { setPadding(dp(14), dp(9), dp(16), dp(9)) }
+        netIcon = ImageView(this).apply { setImageResource(R.drawable.ms_wifi); setColorFilter(fg) }
+        status.addView(netIcon, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(10) })
+        status.addView(TextClock(this).apply {
             format24Hour = "HH:mm"
             format12Hour = "HH:mm"
             setTextColor(fg)
-            textSize = 14f
-            typeface = Typeface.DEFAULT_BOLD
-        }, wrapParams(end = 14))
-        bar.addView(TextView(this).apply {
+            textSize = 15f
+            typeface = labelFont
+        }, wrapParams(end = 12))
+        status.addView(TextView(this).apply {
             text = getString(R.string.app_name)
             setTextColor(muted)
-            textSize = 14f
+            textSize = 15f
+            typeface = softFont
         })
+        bar.addView(status)
+        watchNetwork()
 
         selectTab(TAB_HOME)
         return bar
+    }
+
+    // ---------------------------------------------------------------- état du réseau (barre du haut)
+
+    private lateinit var netIcon: ImageView
+    private var netState = ""
+
+    /** Icône Wi-Fi / câble / hors ligne, mise à jour dès que la connexion change. */
+    private fun watchNetwork() {
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        fun update() {
+            val caps = try { cm.getNetworkCapabilities(cm.activeNetwork) } catch (_: Exception) { null }
+            val state = when {
+                caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "none"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "wifi"
+            }
+            runOnUiThread { showNetwork(state) }
+        }
+        update()
+        if (Build.VERSION.SDK_INT >= 24) try {
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = update()
+                override fun onLost(network: Network) = update()
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = update()
+            })
+        } catch (_: Exception) {}
+    }
+
+    private fun showNetwork(state: String) {
+        if (state == netState) return
+        netState = state
+        when (state) {
+            "ethernet" -> { netIcon.setImageResource(R.drawable.ms_settings_ethernet); netIcon.setColorFilter(fg) }
+            "wifi" -> { netIcon.setImageResource(R.drawable.ms_wifi); netIcon.setColorFilter(fg) }
+            else -> { netIcon.setImageResource(R.drawable.ms_wifi_off); netIcon.setColorFilter(Color.parseColor("#FF8A80")) }
+        }
+        netIcon.contentDescription = netLabel()
+    }
+
+    private fun netLabel() = when (netState) {
+        "ethernet" -> "Câble"
+        "wifi" -> "Connecté"
+        else -> "Hors ligne"
     }
 
     /** Image du film / de la série sur TOUT l'écran, derrière le reste. */
@@ -576,19 +645,19 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         heroTitle = TextView(this).apply {
-            setTextColor(fg); textSize = 38f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg); textSize = 40f; typeface = titleFont
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             setShadowLayer(dp(8).toFloat(), 0f, dp(2).toFloat(), 0x99000000.toInt())
         }
         heroInfo = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         heroLine = TextView(this).apply {
-            setTextColor(Color.parseColor("#E3E7ED")); textSize = 14f
+            setTextColor(Color.parseColor("#E3E7ED")); textSize = 15f
             setLineSpacing(0f, 1.15f)
             maxLines = 2; ellipsize = TextUtils.TruncateAt.END
         }
-        heroOpen = heroButton("▶  Regarder", primary = true) { featured.getOrNull(featuredIndex)?.let { watchOrDetail(it) } }
-        heroTrailer = heroButton("Bande-annonce") { featured.getOrNull(featuredIndex)?.trailer?.let { openTrailer(it) } }
-        heroMore = heroButton("Infos") { featured.getOrNull(featuredIndex)?.let { openShow(it) } }
+        heroOpen = heroButton("Regarder", R.drawable.ms_play_arrow, primary = true) { featured.getOrNull(featuredIndex)?.let { watchOrDetail(it) } }
+        heroTrailer = heroButton("Bande-annonce", R.drawable.ms_movie) { featured.getOrNull(featuredIndex)?.trailer?.let { openTrailer(it) } }
+        heroMore = heroButton("Infos", R.drawable.ms_info) { featured.getOrNull(featuredIndex)?.let { openShow(it) } }
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false; clipToPadding = false
@@ -602,7 +671,7 @@ class MainActivity : Activity() {
         heroText.addView(heroTitle, LinearLayout.LayoutParams(dp(560), WRAP).apply { topMargin = dp(6) })
         heroText.addView(heroInfo, wrapParams().apply { topMargin = dp(10) })
         heroText.addView(heroLine, LinearLayout.LayoutParams(dp(520), WRAP).apply { topMargin = dp(8) })
-        heroText.addView(buttons, wrapParams().apply { topMargin = dp(14) })
+        heroText.addView(buttons, wrapParams().apply { topMargin = dp(18) })
         box.addView(heroText, FrameLayout.LayoutParams(MATCH, MATCH))
 
         dots = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -621,7 +690,7 @@ class MainActivity : Activity() {
         }
         page.addView(TextView(this).apply {
             text = "Actualités du moment"
-            setTextColor(fg); textSize = 24f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg); textSize = 26f; typeface = titleFont
             setPadding(0, 0, 0, dp(10))
         })
         newsChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -630,9 +699,9 @@ class MainActivity : Activity() {
             newsChips.addView(TextView(this).apply {
                 text = n ?: "Tout"
                 tag = n
-                textSize = 13f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(14), dp(6), dp(14), dp(6))
+                textSize = 14f
+                typeface = labelFont
+                setPadding(dp(16), dp(7), dp(16), dp(7))
                 isFocusable = true
                 setOnClickListener { newsFilter = n; styleChips(); showNews() }
                 setOnFocusChangeListener { _, _ -> styleChips() }
@@ -657,60 +726,133 @@ class MainActivity : Activity() {
         }.apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, intArrayOf(0xF5161B23.toInt(), 0xFA161B23.toInt()))
-            setPadding(dp(22), dp(24), dp(22), dp(18))
+            setPadding(dp(20), dp(24), dp(20), dp(18))
             visibility = View.GONE
             elevation = dp(12).toFloat()
         }
         p.addView(TextView(this).apply {
             text = "Réglages rapides"
-            setTextColor(fg); textSize = 19f; typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(6), 0, 0, dp(12))
+            setTextColor(fg); textSize = 21f; typeface = titleFont
+            setPadding(dp(8), 0, 0, dp(6))
         })
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        list.addView(panelGroup("Télé"))
         val items = listOf(
-            "Wi-Fi" to Settings.ACTION_WIFI_SETTINGS,
-            "Bluetooth" to Settings.ACTION_BLUETOOTH_SETTINGS,
-            "Son" to Settings.ACTION_SOUND_SETTINGS,
-            "Image et écran" to Settings.ACTION_DISPLAY_SETTINGS,
-            "Mise en veille" to Settings.ACTION_DREAM_SETTINGS,
-            "Date et heure" to Settings.ACTION_DATE_SETTINGS,
-            "Applications" to Settings.ACTION_APPLICATION_SETTINGS,
-            "Tous les paramètres" to Settings.ACTION_SETTINGS
+            Triple("Wi-Fi", R.drawable.ms_wifi, Settings.ACTION_WIFI_SETTINGS),
+            Triple("Bluetooth", R.drawable.ms_bluetooth, Settings.ACTION_BLUETOOTH_SETTINGS),
+            Triple("Son", R.drawable.ms_volume_up, Settings.ACTION_SOUND_SETTINGS),
+            Triple("Image et écran", R.drawable.ms_tv, Settings.ACTION_DISPLAY_SETTINGS),
+            Triple("Mise en veille", R.drawable.ms_bedtime, Settings.ACTION_DREAM_SETTINGS),
+            Triple("Date et heure", R.drawable.ms_schedule, Settings.ACTION_DATE_SETTINGS),
+            Triple("Applications", R.drawable.ms_apps, Settings.ACTION_APPLICATION_SETTINGS),
+            Triple("Tous les paramètres", R.drawable.ms_settings, Settings.ACTION_SETTINGS)
         )
-        for ((label, action) in items) {
-            list.addView(panelItem(label) { hideQuickPanel(); openSettings(action) })
+        for ((label, icon, action) in items) {
+            val r = panelItem(icon, label) { hideQuickPanel(); openSettings(action) }
+            panelStates[label] = r.third
+            list.addView(r.first)
         }
-        list.addView(panelItem("Raccourci Canal+ : changer l'appli") { hideQuickPanel(); chooseCanalApp() })
-        homeItem = panelItem(homeLabel()) { toggleHomeLock() }
-        list.addView(homeItem)
-        updateItem = panelItem("Rechercher une mise à jour") {
+        list.addView(panelGroup("Drivors TV"))
+        val canal = panelItem(R.drawable.ms_swap_horiz, "Raccourci Canal+") { hideQuickPanel(); chooseCanalApp() }
+        panelStates["Canal"] = canal.third
+        list.addView(canal.first)
+        val home = panelItem(R.drawable.ms_home, "Bouton Accueil") { toggleHomeLock() }
+        homeItem = home.third
+        homeSwitch = switchView()
+        home.first.addView(homeSwitch, LinearLayout.LayoutParams(dp(36), dp(20)).apply { marginStart = dp(8) })
+        list.addView(home.first)
+        val upd = panelItem(R.drawable.ms_system_update, "Rechercher une mise à jour") {
             if (pendingUpdate != null) startUpdate() else checkUpdate(manual = true)
         }
-        list.addView(updateItem)
+        updateItem = upd.second
+        list.addView(upd.first)
         list.addView(TextView(this).apply {
             text = "Drivors TV v" + Updater.currentName(this@MainActivity) +
                 "\nFilms et séries : TMDB · Actualités : RFI, France 24, BBC Afrique, Jeune Afrique, Le Monde"
             setTextColor(muted); textSize = 12f
-            setPadding(dp(14), dp(10), 0, 0)
+            setPadding(dp(12), dp(12), 0, 0)
         })
         p.addView(ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(list) },
             LinearLayout.LayoutParams(MATCH, 0, 1f))
         return p
     }
 
-    private fun panelItem(label: String, action: () -> Unit) = TextView(this).apply {
-        text = label
-        setTextColor(fg)
-        textSize = 15f
-        setPadding(dp(14), dp(10), dp(14), dp(10))
-        isFocusable = true
-        background = rounded(Color.TRANSPARENT, 12)
-        setOnFocusChangeListener { _, f ->
-            background = rounded(if (f) fg else Color.TRANSPARENT, 12)
-            setTextColor(if (f) bg else fg)
+    private val panelStates = HashMap<String, TextView>()
+    private lateinit var homeSwitch: FrameLayout
+
+    /** Titre de groupe du panneau (« TÉLÉ », « DRIVORS TV »). */
+    private fun panelGroup(t: String) = TextView(this).apply {
+        text = t.uppercase()
+        setTextColor(muted); textSize = 11f; typeface = labelFont
+        letterSpacing = 0.12f
+        setPadding(dp(12), dp(14), 0, dp(6))
+    }
+
+    /** Ligne du panneau : icône, texte, état à droite. Renvoie (ligne, texte, état). */
+    private fun panelItem(icon: Int, label: String, action: () -> Unit): Triple<LinearLayout, TextView, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            isFocusable = true
+            background = rounded(Color.TRANSPARENT, 12)
+            setOnClickListener { action() }
         }
-        setOnClickListener { action() }
-        layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(3) }
+        val img = ImageView(this).apply { setImageResource(icon); setColorFilter(fg) }
+        val text = TextView(this).apply {
+            this.text = label
+            setTextColor(fg); textSize = 15f
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        }
+        val state = TextView(this).apply { setTextColor(muted); textSize = 13f; maxLines = 1 }
+        row.addView(img, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(12) })
+        row.addView(text, LinearLayout.LayoutParams(0, WRAP, 1f))
+        row.addView(state, wrapParams())
+        row.setOnFocusChangeListener { _, f ->
+            row.background = rounded(if (f) fg else Color.TRANSPARENT, 12)
+            img.setColorFilter(if (f) bg else fg)
+            text.setTextColor(if (f) bg else fg)
+            state.setTextColor(if (f) 0xB30B0E14.toInt() else muted)
+        }
+        row.layoutParams = LinearLayout.LayoutParams(MATCH, WRAP).apply { bottomMargin = dp(2) }
+        return Triple(row, text, state)
+    }
+
+    /** Petit interrupteur (activé / désactivé). */
+    private fun switchView() = FrameLayout(this).apply {
+        addView(View(this@MainActivity).apply { background = oval(Color.WHITE, null) },
+            FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER_VERTICAL or Gravity.START).apply { marginStart = dp(3); marginEnd = dp(3) })
+    }
+
+    private fun setSwitch(s: FrameLayout, on: Boolean) {
+        s.background = rounded(if (on) accent else Color.parseColor("#5A6478"), 99)
+        val knob = s.getChildAt(0) ?: return
+        (knob.layoutParams as FrameLayout.LayoutParams).gravity = Gravity.CENTER_VERTICAL or (if (on) Gravity.END else Gravity.START)
+        knob.requestLayout()
+    }
+
+    /** Interrupteur du bouton Accueil, et « à autoriser » si l'accessibilité n'est pas encore activée. */
+    private fun refreshHomeRow() {
+        val on = homeLockOn()
+        homeItem.text = if (on && !serviceEnabled()) "à autoriser" else ""
+        setSwitch(homeSwitch, on)
+    }
+
+    /** États affichés à droite des lignes, relus à chaque ouverture du panneau. */
+    private fun refreshPanelStates() {
+        panelStates["Wi-Fi"]?.text = netLabel()
+        panelStates["Bluetooth"]?.text = try {
+            val bt = (getSystemService(BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+            when { bt == null -> ""; bt.isEnabled -> "Activé"; else -> "Désactivé" }
+        } catch (_: Exception) { "" }
+        panelStates["Son"]?.text = try {
+            val am = getSystemService(AUDIO_SERVICE) as AudioManager
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            "${am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max} %"
+        } catch (_: Exception) { "" }
+        panelStates["Applications"]?.text = apps.size.toString()
+        panelStates["Canal"]?.text = canalLabel()
+        refreshHomeRow()
     }
 
     // ---------------------------------------------------------------- données : les applis
@@ -730,7 +872,9 @@ class MainActivity : Activity() {
                     .setClassName(ai.packageName, ai.name)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 val banner = ai.loadBanner(pm) ?: ai.applicationInfo.loadBanner(pm)
-                found[ai.packageName] = App(ri.loadLabel(pm).toString(), ai.packageName, ri.loadIcon(pm), banner, intent)
+                @Suppress("DEPRECATION")
+                val installed = try { pm.getPackageInfo(ai.packageName, 0).firstInstallTime } catch (_: Exception) { 0L }
+                found[ai.packageName] = App(ri.loadLabel(pm).toString(), ai.packageName, ri.loadIcon(pm), banner, intent, installed)
             }
         }
         // Ordre choisi par l'utilisateur, puis les nouvelles applis par ordre alphabétique
@@ -760,7 +904,58 @@ class MainActivity : Activity() {
             .show()
     }
 
+    // ---------------------------------------------------------------- tri de la page Applis
+
+    private lateinit var sortChips: LinearLayout
+    private var appSort = 0 // 0 : mon ordre, 1 : A → Z, 2 : récentes
+
+    private fun gridApps(): List<App> = when (appSort) {
+        1 -> apps.sortedBy { it.label.lowercase() }
+        2 -> apps.sortedByDescending { it.installed }
+        else -> apps
+    }
+
+    private fun buildSortChips(): LinearLayout {
+        appSort = prefs.getInt("app_sort", 0)
+        sortChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(6)) }
+        listOf("Mon ordre", "A → Z", "Récentes").forEachIndexed { i, label ->
+            sortChips.addView(TextView(this).apply {
+                text = label
+                textSize = 14f
+                typeface = labelFont
+                setPadding(dp(16), dp(7), dp(16), dp(7))
+                isFocusable = true
+                setOnClickListener { setAppSort(i) }
+                setOnFocusChangeListener { _, _ -> styleSortChips() }
+            }, wrapParams(end = 8))
+        }
+        styleSortChips()
+        return sortChips
+    }
+
+    private fun setAppSort(i: Int) {
+        appSort = i
+        prefs.edit().putInt("app_sort", i).apply()
+        styleSortChips()
+        appsGrid.removeAllViews()
+        for (x in gridApps()) appsGrid.addView(roundApp(x, withLabel = true))
+    }
+
+    private fun styleSortChips() {
+        for (i in 0 until sortChips.childCount) {
+            val c = sortChips.getChildAt(i) as TextView
+            c.background = rounded(when {
+                c.hasFocus() -> fg
+                i == appSort -> accent
+                else -> pill
+            }, 99)
+            c.setTextColor(if (c.hasFocus() || i == appSort) bg else fg)
+        }
+    }
+
     private fun startMove(a: App) {
+        // Le déplacement se fait dans « Mon ordre » : la grille y revient si elle était triée
+        if (currentTab == TAB_APPS && appSort != 0) setAppSort(0)
         movingPkg = a.pkg
         toast("◀ ▶ pour déplacer ${a.label}, puis OK pour valider")
         refocusApp(a.pkg)
@@ -789,21 +984,22 @@ class MainActivity : Activity() {
         myAppsRow.removeAllViews()
         for (x in apps) myAppsRow.addView(roundApp(x, withLabel = false))
         appsGrid.removeAllViews()
-        for (x in apps) appsGrid.addView(roundApp(x, withLabel = true))
+        for (x in gridApps()) appsGrid.addView(roundApp(x, withLabel = true))
     }
 
     /** Remet la sélection sur l'appli (dans la rangée ou la grille affichée) et montre si elle se déplace. */
     private fun refocusApp(pkg: String) {
         val i = apps.indexOfFirst { it.pkg == pkg }
         if (i < 0) return
-        val v: View? = if (currentTab == TAB_APPS) (appsGrid.getChildAt(i) as? ViewGroup)?.getChildAt(0) else myAppsRow.getChildAt(i)
+        val list = if (currentTab == TAB_APPS) appsGrid else myAppsRow
+        val v: View? = (list.getChildAt(if (currentTab == TAB_APPS) gridApps().indexOfFirst { it.pkg == pkg } else i) as? ViewGroup)?.getChildAt(0)
         v?.post {
             v.requestFocus()
             // orange pendant le déplacement, anneau normal de sélection une fois validé
             val moving = movingPkg == pkg
             v.foreground = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setStroke(dp(if (moving) 4 else 3), if (moving) Color.parseColor("#F5A524") else accent)
+                setStroke(dp(if (moving) 4 else 3), if (moving) Color.parseColor("#F5A524") else fg)
             }
         }
     }
@@ -977,7 +1173,7 @@ class MainActivity : Activity() {
         heroLine.text = s.summary
         heroLine.visibility = if (s.summary.isBlank()) View.GONE else View.VISIBLE
 
-        heroOpen.text = if (s.platform.isNotEmpty()) "▶  Regarder sur ${s.platform}" else "▶  Regarder"
+        heroOpen.text = if (s.platform.isNotEmpty()) "Regarder sur ${s.platform}" else "Regarder"
         heroOpen.visibility = if (s.platform.isNotEmpty()) View.VISIBLE else View.GONE
         heroTrailer.visibility = if (s.trailer != null) View.VISIBLE else View.GONE
         heroMore.visibility = View.VISIBLE
@@ -1047,11 +1243,11 @@ class MainActivity : Activity() {
         }, wrapParams(end = 12))
         if (s.rating > 0) row.addView(TextView(this).apply {
             text = "★ " + String.format(Locale.FRANCE, "%.1f", s.rating)
-            setTextColor(Color.parseColor("#F5C518")); textSize = 14f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#F5C518")); textSize = 15f; typeface = labelFont
         }, wrapParams(end = 12))
         row.addView(TextView(this).apply {
             text = metaLine(s)
-            setTextColor(muted); textSize = 14f
+            setTextColor(muted); textSize = 15f
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         })
     }
@@ -1140,25 +1336,46 @@ class MainActivity : Activity() {
 
     private fun heroButtons() = listOf<View>(heroOpen, heroTrailer, heroMore).filter { it.visibility == View.VISIBLE }
 
+    /** Icône (Material Symbols) devant le texte d'un bouton, de la couleur du texte. */
+    private fun withIcon(t: TextView, icon: Int, size: Int) {
+        val d = getDrawable(icon)?.mutate() ?: return
+        d.setBounds(0, 0, dp(size), dp(size))
+        t.setCompoundDrawablesRelative(d, null, null, null)
+        t.compoundDrawablePadding = dp(8)
+        t.compoundDrawableTintList = ColorStateList.valueOf(fg)
+    }
+
+    /** Même effet de sélection partout : légère lueur blanche autour de l'élément. */
+    private fun glow(v: View, on: Boolean) {
+        v.elevation = if (on) dp(10).toFloat() else 0f
+        if (Build.VERSION.SDK_INT >= 28) {
+            v.outlineAmbientShadowColor = Color.WHITE
+            v.outlineSpotShadowColor = Color.WHITE
+        }
+    }
+
     /** Bouton de la bannière : verre au repos, blanc quand il est sélectionné. ◀ / ▶ aux bords : titre précédent / suivant. */
-    private fun heroButton(label: String, primary: Boolean = false, nav: Boolean = true, action: () -> Unit) = TextView(this).apply {
+    private fun heroButton(label: String, icon: Int, primary: Boolean = false, nav: Boolean = true, action: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 14f
-        typeface = Typeface.DEFAULT_BOLD
-        setPadding(dp(if (primary) 22 else 18), dp(9), dp(if (primary) 22 else 18), dp(9))
+        textSize = 16f
+        typeface = labelFont
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(if (primary) 20 else 16), dp(11), dp(if (primary) 24 else 20), dp(11))
+        withIcon(this, icon, 20)
         isFocusable = true
         background = if (primary) rounded(0x59FFFFFF, 99) else glass()
         setTextColor(fg)
         setOnClickListener { action() }
         setOnFocusChangeListener { v, f ->
             v.animate().scaleX(if (f) 1.08f else 1f).scaleY(if (f) 1.08f else 1f).setStartDelay(0).setDuration(120).start()
-            v.elevation = if (f) dp(8).toFloat() else 0f
+            glow(v, f)
             v.background = when {
                 f -> rounded(Color.WHITE, 99)
                 primary -> rounded(0x59FFFFFF, 99)
                 else -> glass()
             }
             setTextColor(if (f) bg else fg)
+            compoundDrawableTintList = ColorStateList.valueOf(if (f) bg else fg)
             handler.post { scheduleRotate() }
         }
         setOnKeyListener { v, code, ev ->
@@ -1261,7 +1478,7 @@ class MainActivity : Activity() {
         }, wrapParams())
         val title = TextView(this).apply {
             text = s.name
-            setTextColor(fg); textSize = 34f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg); textSize = 38f; typeface = titleFont
             maxLines = 2; ellipsize = TextUtils.TruncateAt.END
         }
         val logo = ImageView(this).apply {
@@ -1288,16 +1505,16 @@ class MainActivity : Activity() {
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; clipChildren = false; clipToPadding = false }
         var first: View? = null
         if (s.platform.isNotEmpty()) {
-            val watch = heroButton("▶  Regarder sur ${s.platform}", primary = true, nav = false) {
+            val watch = heroButton("Regarder sur ${s.platform}", R.drawable.ms_play_arrow, primary = true, nav = false) {
                 if (!openPlatform(s)) toast("L'appli ${s.platform} n'est pas installée sur la télé")
             }
             buttons.addView(watch, wrapParams(end = 12)); first = watch
         }
         s.trailer?.let { key ->
-            val tr = heroButton("Bande-annonce", nav = false) { openTrailer(key) }
+            val tr = heroButton("Bande-annonce", R.drawable.ms_movie, nav = false) { openTrailer(key) }
             buttons.addView(tr, wrapParams(end = 12)); if (first == null) first = tr
         }
-        val close = heroButton("Fermer", nav = false) { closeDetail() }
+        val close = heroButton("Fermer", R.drawable.ms_close, nav = false) { closeDetail() }
         buttons.addView(close)
         col.addView(buttons, wrapParams().apply { topMargin = dp(20) })
         detail.addView(col, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -1428,7 +1645,7 @@ class MainActivity : Activity() {
         })
         card.addView(TextView(this).apply {
             text = n.title
-            setTextColor(fg); textSize = 22f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg); textSize = 24f; typeface = labelFont
             setPadding(0, dp(6), 0, dp(10))
         })
         card.addView(TextView(this).apply {
@@ -1437,11 +1654,11 @@ class MainActivity : Activity() {
             setLineSpacing(0f, 1.25f)
         })
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(16), 0, 0) }
-        val close = actionButton("Fermer") { closeDetail() }
+        val close = actionButton("Fermer", R.drawable.ms_close) { closeDetail() }
         buttons.addView(close, wrapParams(end = 12))
         val view = Intent(Intent.ACTION_VIEW, Uri.parse(n.link))
         if (n.link.startsWith("https://") && view.resolveActivity(packageManager) != null) {
-            buttons.addView(actionButton("Lire l'article complet") { tryStart(view) })
+            buttons.addView(actionButton("Lire l'article complet", R.drawable.ms_info) { tryStart(view) })
         }
         card.addView(buttons)
         val sv = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(card) }
@@ -1478,9 +1695,45 @@ class MainActivity : Activity() {
         }
         Images.load(s.poster, card, 300)
         card.contentDescription = s.name + if (s.platform.isNotEmpty()) " sur ${s.platform}" else ""
+        // Titre et plateforme sous l'affiche sélectionnée
+        val name = focusLabel(s.name, fg, 13f, labelFont)
+        val where = focusLabel(listOf(s.platform, s.year).filter { it.isNotBlank() }.joinToString(" · "), muted, 11f, null)
+        card.setOnFocusChangeListener { _, f ->
+            val v = if (f) View.VISIBLE else View.INVISIBLE
+            name.visibility = v; where.visibility = v
+        }
         focusEffect(card, ring = true, radius = 12)
-        card.layoutParams = LinearLayout.LayoutParams(dp(98), dp(140)).apply { marginEnd = dp(12) }
-        return card
+        return labeledCell(card, dp(98), dp(140), listOf(name, where), end = 12)
+    }
+
+    /** Petit texte caché, affiché seulement quand l'élément au-dessus est sélectionné. */
+    private fun focusLabel(t: String, color: Int, size: Float, font: Typeface?) = TextView(this).apply {
+        text = t
+        setTextColor(color); textSize = size
+        if (font != null) typeface = font
+        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER_HORIZONTAL
+        setShadowLayer(dp(4).toFloat(), 0f, dp(1).toFloat(), 0x99000000.toInt())
+        visibility = View.INVISIBLE
+    }
+
+    /** Élément + textes en dessous ; les textes peuvent déborder un peu sur les côtés sans pousser les voisins. */
+    private fun labeledCell(top: View, w: Int, h: Int, labels: List<TextView>, end: Int): View {
+        val cell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false; clipToPadding = false
+        }
+        cell.addView(top, LinearLayout.LayoutParams(w, h))
+        val extra = dp(22)
+        labels.forEachIndexed { i, l ->
+            cell.addView(l, LinearLayout.LayoutParams(w + 2 * extra, WRAP).apply {
+                marginStart = -extra; marginEnd = -extra
+                topMargin = if (i == 0) dp(8) else 0
+            })
+        }
+        cell.layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { marginEnd = dp(end) }
+        return cell
     }
 
     /** Titre de rangée façon Google TV : icône de l'appli + son nom. */
@@ -1494,7 +1747,7 @@ class MainActivity : Activity() {
         }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(8) })
         addView(TextView(this@MainActivity).apply {
             text = label
-            setTextColor(fg); textSize = 18f; typeface = Typeface.DEFAULT_BOLD
+            setTextColor(fg); textSize = 19f; typeface = labelFont
         })
     }
 
@@ -1522,7 +1775,7 @@ class MainActivity : Activity() {
         }
         img.setOnFocusChangeListener { v, f ->
             v.animate().scaleX(if (f) 1.08f else 1f).scaleY(if (f) 1.08f else 1f).setDuration(140).start()
-            v.elevation = if (f) dp(10).toFloat() else 0f
+            glow(v, f)
             v.foreground = if (f) GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setStroke(dp(3), fg) } else null
             label.visibility = if (f) View.VISIBLE else View.INVISIBLE
         }
@@ -1595,54 +1848,73 @@ class MainActivity : Activity() {
             circle.addView(ImageView(this).apply {
                 setImageDrawable(a.icon)
                 scaleType = ImageView.ScaleType.FIT_CENTER
-            }, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER))
+            }, FrameLayout.LayoutParams(dp(if (withLabel) 54 else 46), dp(if (withLabel) 54 else 46), Gravity.CENTER))
         }
         focusEffect(circle, ring = true, oval = true)
 
         if (!withLabel) {
-            circle.layoutParams = LinearLayout.LayoutParams(dp(69), dp(69)).apply {
-                marginEnd = dp(18)
+            // Rangée « Mes applis » : le nom apparaît sous l'appli sélectionnée
+            val name = focusLabel(a.label, fg, 13f, labelFont)
+            val prev = circle.onFocusChangeListener
+            circle.setOnFocusChangeListener { v, f ->
+                prev?.onFocusChange(v, f)
+                name.visibility = if (f) View.VISIBLE else View.INVISIBLE
             }
-            return circle
+            return labeledCell(circle, dp(69), dp(69), listOf(name), end = 18)
         }
         val cell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(6), dp(8), dp(6), dp(8))
+            setPadding(dp(8), dp(10), dp(8), dp(10))
             clipChildren = false; clipToPadding = false // l'appli agrandie n'est pas coupée
         }
-        cell.addView(circle, LinearLayout.LayoutParams(dp(69), dp(69)))
-        cell.addView(TextView(this).apply {
+        cell.addView(circle, LinearLayout.LayoutParams(dp(80), dp(80)))
+        val label = TextView(this).apply {
             text = a.label
             setTextColor(muted)
-            textSize = 11f
+            textSize = 12f
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
-        }, LinearLayout.LayoutParams(dp(92), WRAP).apply { topMargin = dp(6) })
+        }
+        val prev = circle.onFocusChangeListener
+        circle.setOnFocusChangeListener { v, f ->
+            prev?.onFocusChange(v, f)
+            label.setTextColor(if (f) fg else muted)
+            label.typeface = if (f) labelFont else Typeface.DEFAULT
+        }
+        cell.addView(label, LinearLayout.LayoutParams(dp(104), WRAP).apply { topMargin = dp(8) })
         return cell
     }
 
     private fun tabView(label: String, index: Int): TextView = TextView(this).apply {
         text = label
-        textSize = 14f
-        typeface = Typeface.DEFAULT_BOLD
-        setPadding(dp(15), dp(7), dp(15), dp(7))
+        textSize = 15f
+        typeface = labelFont
+        gravity = Gravity.CENTER_HORIZONTAL
+        // trait sous l'onglet affiché (place réservée sur tous les onglets : rien ne bouge)
+        setPadding(dp(15), dp(7), dp(15), dp(3))
+        compoundDrawablePadding = dp(2)
         isFocusable = true
         setOnClickListener { onTab(index) }
         setOnFocusChangeListener { _, _ -> styleTabs() }
     }
 
-    private fun actionButton(label: String, action: () -> Unit) = TextView(this).apply {
+    private fun actionButton(label: String, icon: Int, action: () -> Unit) = TextView(this).apply {
         text = label
-        textSize = 14f
-        typeface = Typeface.DEFAULT_BOLD
-        setPadding(dp(18), dp(8), dp(18), dp(8))
+        textSize = 16f
+        typeface = labelFont
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(10), dp(20), dp(10))
+        withIcon(this, icon, 20)
         isFocusable = true
         background = rounded(pill, 99)
         setTextColor(fg)
-        setOnFocusChangeListener { _, f ->
+        setOnFocusChangeListener { v, f ->
             background = rounded(if (f) fg else pill, 99)
             setTextColor(if (f) bg else fg)
+            compoundDrawableTintList = ColorStateList.valueOf(if (f) bg else fg)
+            v.animate().scaleX(if (f) 1.06f else 1f).scaleY(if (f) 1.06f else 1f).setDuration(120).start()
+            glow(v, f)
         }
         setOnClickListener { action() }
     }
@@ -1692,8 +1964,8 @@ class MainActivity : Activity() {
     private fun rowTitle(t: String) = TextView(this).apply {
         text = t
         setTextColor(fg)
-        textSize = 17f
-        typeface = Typeface.DEFAULT_BOLD
+        textSize = 19f
+        typeface = labelFont
         setShadowLayer(dp(6).toFloat(), 0f, dp(1).toFloat(), 0x80000000.toInt())
         setPadding(0, dp(4), 0, dp(8))
     }
@@ -1707,6 +1979,9 @@ class MainActivity : Activity() {
         }
     }.apply {
         isHorizontalScrollBarEnabled = false
+        // fondu sur les bords : on voit que la rangée continue
+        isHorizontalFadingEdgeEnabled = true
+        setFadingEdgeLength(dp(56))
         // de la marge autour : une carte agrandie (sélection) n'est jamais coupée
         setPadding(dp(8), dp(10), dp(8), dp(10))
         clipToPadding = false
@@ -1742,20 +2017,19 @@ class MainActivity : Activity() {
         tabs.forEachIndexed { i, t ->
             val focused = t.hasFocus()
             val current = i == currentTab
-            t.background = rounded(when {
-                focused -> fg
-                current -> 0x40FFFFFF
-                else -> Color.TRANSPARENT
-            }, 99)
-            t.setTextColor(if (focused) bg else fg)
+            t.background = rounded(if (focused) fg else Color.TRANSPARENT, 99)
+            t.setTextColor(if (focused) bg else if (current) fg else muted)
+            val bar = rounded(if (current) accent else Color.TRANSPARENT, 99).apply { setBounds(0, 0, dp(18), dp(3)) }
+            t.setCompoundDrawablesRelative(null, null, null, bar)
         }
     }
 
     private fun showQuickPanel() {
         rememberFocus()
         quickPanel.visibility = View.VISIBLE
+        refreshPanelStates()
         val list = (quickPanel.getChildAt(1) as ScrollView).getChildAt(0) as LinearLayout
-        list.getChildAt(0)?.requestFocus()
+        (0 until list.childCount).map { list.getChildAt(it) }.firstOrNull { it.isFocusable }?.requestFocus()
     }
 
     private fun hideQuickPanel() {
@@ -1807,17 +2081,11 @@ class MainActivity : Activity() {
         return list.split(':').any { it.startsWith(packageName + "/") }
     }
 
-    private fun homeLabel() = when {
-        !homeLockOn() -> "Bouton Accueil → Drivors TV : désactivé"
-        serviceEnabled() -> "Bouton Accueil → Drivors TV : activé"
-        else -> "Bouton Accueil → Drivors TV : à autoriser"
-    }
-
     /** Fixe ou annule Drivors TV comme écran du bouton Accueil. */
     private fun toggleHomeLock() {
         val on = !homeLockOn()
         prefs.edit().putBoolean(HomeRedirectService.PREF, on).apply()
-        homeItem.text = homeLabel()
+        refreshHomeRow()
         if (on && !serviceEnabled()) {
             AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Une autorisation, une seule fois")
@@ -1913,11 +2181,11 @@ class MainActivity : Activity() {
         v.setOnFocusChangeListener { view, f ->
             prev?.onFocusChange(view, f)
             view.animate().scaleX(if (f) 1.1f else 1f).scaleY(if (f) 1.1f else 1f).setDuration(120).start()
-            view.elevation = if (f) dp(8).toFloat() else 0f
+            glow(view, f)
             if (ring) {
                 view.foreground = if (f) GradientDrawable().apply {
                     if (oval) shape = GradientDrawable.OVAL else cornerRadius = dp(radius).toFloat()
-                    setStroke(dp(3), accent)
+                    setStroke(dp(3), fg)
                 } else null
             }
         }
